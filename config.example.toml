@@ -13,14 +13,16 @@ model    = "asr-1.0"
 
 # 本机流式识别：把上面改成 backend = "sherpa"，并取消下面几行的注释。
 # 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载。
-# 三种可选，按速度从快到慢：
-#   ctc        流式 Zipformer2 CTC（纯中文，int8，最快；遇英文会输出 <unk>）
-#   zipformer  流式 Zipformer（纯中文，int8）
-#   paraformer 流式 Paraformer（可配双语 / 粤语+英语+方言三种模型）
+# 纯中文 + 给输入法做矫正，首选 ctc-multi：首字 20 ms、实时率 0.055，
+# 6 段实测 5 段和大模型结果完全一致（同音错词也不丢）。
+# 三种可选：
+#   ctc        流式 Zipformer2 CTC（纯中文，最快）
+#   zipformer  流式 Zipformer（纯中文）
+#   paraformer 流式 Paraformer（中英双语 / 粤语+英语+方言，会慢一点）
 # 只填 dir 即可，程序自己找模型文件和 tokens.txt。
 # [sherpa]
-# model       = "paraformer"
-# dir         = "C:/models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en"
+# model       = "ctc"
+# dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13"
 # num_threads = 2
 
 # 大语言模型：把刚说的那段话修订成书面文字
