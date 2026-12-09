@@ -69,18 +69,18 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
                     continue;
                 }
 
-                let prev = doc.last_paragraph();
+                let prev = doc.prev_paragraph();
                 let prev_for_request = if prev.chars().count() > PREV_MAX_CHARS {
                     String::new()
                 } else {
                     prev
                 };
-                let committed: Vec<char> = doc.committed.chars().collect();
-                let cut = committed
+                let head: Vec<char> = doc.head_text().chars().collect();
+                let cut = head
                     .len()
                     .saturating_sub(prev_for_request.chars().count());
                 let from = cut.saturating_sub(CONTEXT_CHARS);
-                let context: String = committed[from..cut.min(committed.len())].iter().collect();
+                let context: String = head[from..cut.min(head.len())].iter().collect();
 
                 let t0 = std::time::Instant::now();
                 let mut first = true;
@@ -99,11 +99,14 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
                 match res {
                     Ok(outcome) => {
                         if let Some(new_prev) = &outcome.prev_change {
-                            let _ = doc.replace_last_paragraph(&prev_for_request, new_prev);
+                            let _ = doc.replace_prev_paragraph(&prev_for_request, new_prev);
                             println!("\n（上一段改为：{new_prev}）");
                         }
                         if !outcome.cur.trim().is_empty() {
-                            doc.append_committed(&outcome.cur);
+                            if !doc.text.is_empty() && !doc.text.ends_with('\n') {
+                                doc.text.push('\n');
+                            }
+                            doc.text.push_str(&outcome.cur);
                         }
                         println!("\n修订：{}", outcome.cur);
                         if outcome.truncated {
@@ -111,7 +114,10 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
                         }
                     }
                     Err(e) => {
-                        doc.append_committed(&raw);
+                        if !doc.text.is_empty() && !doc.text.ends_with('\n') {
+                            doc.text.push('\n');
+                        }
+                        doc.text.push_str(&raw);
                         println!("\n修订失败：{e:#}，保留原文");
                     }
                 }
@@ -119,7 +125,7 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
         }
     }
 
-    println!("\n\n──── 全文 ────\n{}", doc.committed);
+    println!("\n\n──── 全文 ────\n{}", doc.text);
     Ok(())
 }
 

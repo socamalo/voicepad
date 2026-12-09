@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use egui::text::{LayoutJob, TextFormat};
@@ -15,12 +16,12 @@ use crate::audio::capture::{self, AudioSession};
 use crate::config;
 use crate::config::{Resolved, Settings};
 use crate::defaults::*;
-use crate::editor::{Block, Document};
+use crate::editor::Document;
 use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
 
 #[derive(Default)]
 struct LayoutCache {
-    key: Option<(u64, u64, u32, u32, u64)>,
+    key: Option<(u64, u32, u32, u64)>,
     galley: Option<Arc<egui::Galley>>,
 }
 
@@ -47,6 +48,9 @@ enum Encoding {
 pub struct VoiceApp {
     settings: Settings,
     settings_path: PathBuf,
+    autosave_path: PathBuf,
+    session_path: PathBuf,
+    last_autosave: Instant,
 
     doc: Document,
     file: Option<PathBuf>,
@@ -101,6 +105,12 @@ impl VoiceApp {
 
         let settings_path = config::settings_path(&config_path);
         let settings = config::load_settings(&settings_path);
+        let dir = config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let autosave_path = dir.join("autosave.txt");
+        let session_path = dir.join("session.json");
 
         let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
         let (asr_tx, asr_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -129,6 +139,9 @@ impl VoiceApp {
         let mut app = Self {
             settings,
             settings_path,
+            autosave_path,
+            session_path,
+            last_autosave: Instant::now(),
             doc: Document::new(),
             file: None,
             encoding: Encoding::Utf8,
@@ -163,8 +176,96 @@ impl VoiceApp {
             close_confirm: false,
         };
         app.resume_audio();
+        app.restore_session();
         app.spawn_demo();
         app
+    }
+
+    // ── 自动保存 ────────────────────────────────────────────
+
+    /// 启动时恢复上次没来得及保存的内容。
+    fn restore_session(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.autosave_path) else {
+            return;
+        };
+        if text.trim().is_empty() {
+            self.discard_autosave();
+            return;
+        }
+
+        self.doc.text = text;
+        self.doc.seg = None;
+        self.layout = LayoutCache::default();
+
+        if let Ok(raw) = std::fs::read_to_string(&self.session_path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(path) = value.get("file").and_then(|f| f.as_str()) {
+                    self.file = Some(PathBuf::from(path));
+                }
+                self.encoding = match value.get("encoding").and_then(|e| e.as_str()) {
+                    Some("utf8bom") => Encoding::Utf8Bom,
+                    Some("gbk") => Encoding::Gbk,
+                    _ => Encoding::Utf8,
+                };
+                self.newline = if value.get("newline").and_then(|n| n.as_str()) == Some("crlf") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+            }
+        }
+
+        self.dirty = true;
+        self.status = "已恢复上次的内容".to_owned();
+    }
+
+    /// 每 3 秒、每次语音定稿、每次静音都会写一次，尽量不丢字。
+    fn autosave(&mut self) {
+        let _ = std::fs::write(&self.autosave_path, &self.doc.text);
+
+        let session = serde_json::json!({
+            "file": self.file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "encoding": match self.encoding {
+                Encoding::Utf8 => "utf8",
+                Encoding::Utf8Bom => "utf8bom",
+                Encoding::Gbk => "gbk",
+            },
+            "newline": if self.newline == "\r\n" { "crlf" } else { "lf" },
+        });
+        let _ = std::fs::write(&self.session_path, session.to_string());
+
+        if let Some(path) = self.file.clone() {
+            if self.write_file(&path).is_ok() {
+                self.dirty = false;
+            }
+        }
+        self.last_autosave = Instant::now();
+    }
+
+    fn discard_autosave(&mut self) {
+        let _ = std::fs::remove_file(&self.autosave_path);
+        let _ = std::fs::remove_file(&self.session_path);
+    }
+
+    fn write_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = if self.newline == "\r\n" {
+            self.doc.text.replace('\n', "\r\n")
+        } else {
+            self.doc.text.clone()
+        };
+        let bytes = match self.encoding {
+            Encoding::Utf8 => text.into_bytes(),
+            Encoding::Utf8Bom => {
+                let mut b = vec![0xEF, 0xBB, 0xBF];
+                b.extend(text.into_bytes());
+                b
+            }
+            Encoding::Gbk => {
+                let (b, _, _) = encoding_rs::GBK.encode(&text);
+                b.into_owned()
+            }
+        };
+        std::fs::write(path, bytes)
     }
 
     /// 仅用于开发调试：VOICEPAD_DEMO=1 时模拟一段语音与修订，方便在没有麦克风的机器上看界面。
@@ -242,6 +343,7 @@ impl VoiceApp {
         if let Some(session) = self.audio.take() {
             session.stop();
         }
+        self.autosave();
         self.muted = true;
         self.status = "已静音".to_owned();
         self.ctx.request_repaint();
@@ -264,7 +366,6 @@ impl VoiceApp {
     }
 
     fn apply(&mut self, ev: UiEvent) {
-        let now = self.ctx.input(|i| i.time);
         match ev {
             UiEvent::Started { seg } => {
                 self.max_seg = self.max_seg.max(seg);
@@ -277,7 +378,10 @@ impl VoiceApp {
                 if seg < self.min_seg {
                     return;
                 }
-                if self.doc.asr_append(seg, &text, now) {
+                let cursor = self.cursor_char();
+                let (changed, new_cursor) = self.doc.asr_append(seg, &text, cursor);
+                if changed {
+                    self.set_cursor(new_cursor);
                     self.dirty = true;
                     self.status = "识别中".to_owned();
                 }
@@ -288,11 +392,11 @@ impl VoiceApp {
                     return;
                 }
                 if raw.trim().is_empty() {
-                    self.doc.blocks.retain(|b| b.seg != seg);
+                    self.doc.settle();
                     self.status = "监听中".to_owned();
                     return;
                 }
-                self.doc.begin_revision(seg, &raw, now);
+                self.doc.begin_revision(seg, &raw);
                 self.revision_queue.push_back(Pending { seg, raw });
                 self.status = "修订中".to_owned();
                 self.pump_revision();
@@ -310,13 +414,16 @@ impl VoiceApp {
                 truncated,
             } => {
                 if seg >= self.min_seg {
-                    let before = self.doc.committed.clone();
+                    let before = self.doc.text.clone();
                     if !prev_snapshot.trim().is_empty() && prev_new != prev_snapshot {
-                        let _ = self.doc.replace_last_paragraph(&prev_snapshot, &prev_new);
+                        let _ = self.doc.replace_prev_paragraph(&prev_snapshot, &prev_new);
                     }
-                    self.doc.finish_block(seg, &cur);
+                    let cursor = self.cursor_char();
+                    let (_, new_cursor) = self.doc.finish(seg, &cur, cursor);
+                    self.set_cursor(new_cursor);
                     self.push_undo_snapshot(&before);
                     self.dirty = true;
+                    self.autosave();
                     self.status = "监听中".to_owned();
                     if truncated {
                         self.error = "修订未完成，已保留原文".to_owned();
@@ -347,21 +454,19 @@ impl VoiceApp {
             return;
         };
 
-        let prev = self.doc.last_paragraph();
+        let prev = self.doc.prev_paragraph();
         let prev_for_request = if prev.chars().count() > PREV_MAX_CHARS {
             String::new()
         } else {
             prev
         };
 
-        let committed_chars: Vec<char> = self.doc.committed.chars().collect();
-        let cut = committed_chars
+        let head: Vec<char> = self.doc.head_text().chars().collect();
+        let cut = head
             .len()
             .saturating_sub(prev_for_request.chars().count());
         let take_from = cut.saturating_sub(CONTEXT_CHARS);
-        let context: String = committed_chars[take_from..cut.min(committed_chars.len())]
-            .iter()
-            .collect();
+        let context: String = head[take_from..cut.min(head.len())].iter().collect();
 
         let job = LlmJob {
             seg: pending.seg,
@@ -375,7 +480,7 @@ impl VoiceApp {
     }
 
     fn drop_pending(&mut self) {
-        self.doc.blocks.clear();
+        self.doc.settle();
         self.revision_queue.clear();
         self.min_seg = self.max_seg + 1;
     }
@@ -383,16 +488,11 @@ impl VoiceApp {
     // ── 文件 ────────────────────────────────────────────────
 
     fn settle_blocks(&mut self) {
-        let before = self.doc.committed.clone();
-        let blocks = std::mem::take(&mut self.doc.blocks);
-        if blocks.is_empty() {
+        if self.doc.seg.is_none() {
             return;
         }
-        for b in blocks {
-            if !b.display.trim().is_empty() {
-                self.doc.append_committed(&b.display);
-            }
-        }
+        let before = self.doc.text.clone();
+        self.doc.settle();
         self.push_undo_snapshot(&before);
     }
 
@@ -423,6 +523,7 @@ impl VoiceApp {
         self.layout = LayoutCache::default();
         self.drop_pending();
         self.reset_undo();
+        self.discard_autosave();
         self.status = if self.muted { "已静音" } else { "监听中" }.to_owned();
     }
 
@@ -437,7 +538,7 @@ impl VoiceApp {
             Ok((text, enc, newline)) => {
                 self.settle_blocks();
                 self.doc = Document::new();
-                self.doc.committed = text;
+                self.doc.text = text;
                 self.file = Some(path.clone());
                 self.encoding = enc;
                 self.newline = newline;
@@ -445,6 +546,7 @@ impl VoiceApp {
                 self.layout = LayoutCache::default();
                 self.drop_pending();
                 self.reset_undo();
+                self.discard_autosave();
                 self.error.clear();
                 if let Ok(meta) = std::fs::metadata(&path) {
                     if meta.len() > WARN_FILE_BYTES {
@@ -469,28 +571,11 @@ impl VoiceApp {
         };
 
         self.settle_blocks();
-        let text = if self.newline == "\r\n" {
-            self.doc.committed.replace('\n', "\r\n")
-        } else {
-            self.doc.committed.clone()
-        };
-        let bytes = match self.encoding {
-            Encoding::Utf8 => text.into_bytes(),
-            Encoding::Utf8Bom => {
-                let mut b = vec![0xEF, 0xBB, 0xBF];
-                b.extend(text.into_bytes());
-                b
-            }
-            Encoding::Gbk => {
-                let (b, _, _) = encoding_rs::GBK.encode(&text);
-                b.into_owned()
-            }
-        };
-
-        match std::fs::write(&path, bytes) {
+        match self.write_file(&path) {
             Ok(()) => {
                 self.file = Some(path);
                 self.dirty = false;
+                self.discard_autosave();
                 true
             }
             Err(e) => {
@@ -504,14 +589,15 @@ impl VoiceApp {
 
     fn undo(&mut self) {
         let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
-        let text = self.doc.committed.clone();
+        let text = self.doc.text.clone();
         let cursor = state
             .cursor
             .char_range()
             .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(egui::text::CharIndex(0))));
         let mut undoer = state.undoer();
         if let Some((range, prev)) = undoer.undo(&(cursor, text)) {
-            self.doc.committed = prev.clone();
+            self.doc.text = prev.clone();
+            self.doc.settle();
             state.cursor.set_char_range(Some(range.clone()));
             state.set_undoer(undoer);
             state.store(&self.ctx, self.editor_id);
@@ -521,14 +607,15 @@ impl VoiceApp {
 
     fn redo(&mut self) {
         let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
-        let text = self.doc.committed.clone();
+        let text = self.doc.text.clone();
         let cursor = state
             .cursor
             .char_range()
             .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(egui::text::CharIndex(0))));
         let mut undoer = state.undoer();
         if let Some((range, next)) = undoer.redo(&(cursor, text)) {
-            self.doc.committed = next.clone();
+            self.doc.text = next.clone();
+            self.doc.settle();
             state.cursor.set_char_range(Some(range.clone()));
             state.set_undoer(undoer);
             state.store(&self.ctx, self.editor_id);
@@ -536,8 +623,24 @@ impl VoiceApp {
         }
     }
 
-    fn select_range(&mut self, start: usize, end: usize) {
+    fn cursor_char(&self) -> usize {
+        TextEditState::load(&self.ctx, self.editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.primary.index.0)
+            .unwrap_or_else(|| self.doc.text.chars().count())
+    }
+
+    fn set_cursor(&mut self, pos: usize) {
         let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(egui::text::CharIndex(pos)),
+            )));
+        state.store(&self.ctx, self.editor_id);
+    }
+
+    fn select_range(&mut self, start: usize, end: usize) {        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
             egui::text::CCursor::new(egui::text::CharIndex(start)),
             egui::text::CCursor::new(egui::text::CharIndex(end)),
@@ -551,7 +654,7 @@ impl VoiceApp {
         if needle.is_empty() {
             return;
         }
-        let hay: Vec<char> = self.doc.committed.chars().collect();
+        let hay: Vec<char> = self.doc.text.chars().collect();
         if hay.len() < needle.len() {
             return;
         }
@@ -583,7 +686,7 @@ impl VoiceApp {
             return;
         }
         let r = self.find.replacement.clone();
-        self.doc.committed = self.doc.committed.replace(&q, &r);
+        self.doc.text = self.doc.text.replace(&q, &r);
         self.dirty = true;
     }
 
@@ -735,7 +838,7 @@ impl VoiceApp {
                 self.find.replace = true;
             }
             if ui.button("复制全文").clicked() {
-                ui.ctx().copy_text(self.doc.committed.clone());
+                ui.ctx().copy_text(self.doc.text.clone());
             }
             ui.separator();
             let name = self
@@ -781,37 +884,17 @@ impl VoiceApp {
         let viewport_rows = (ui.available_height() / row_h).floor().max(1.0) as usize;
         let now = ui.input(|i| i.time);
 
-        // 流式文字与正文拼在同一份排版里，看起来就是输入框里正在打的字。
-        let mut tail_runs: Vec<(String, Option<Color32>)> = Vec::new();
-        let mut tail = String::new();
-        let mut fading = false;
-        for block in &self.doc.blocks {
-            let chars: Vec<char> = block.display.chars().collect();
-            let mut current = String::new();
-            let mut current_bg: Option<Color32> = None;
-            for (i, ch) in chars.iter().enumerate() {
-                let bg = if self.highlight {
-                    change_color(block, i, now)
-                } else {
-                    None
-                };
-                if bg.is_some() {
-                    fading = true;
+        // 正在修订的那一段里，刚改动过的字给一层淡出底色。
+        let mut ranges: Vec<(usize, usize, f64)> = Vec::new();
+        if self.highlight {
+            if let Some(seg) = &self.doc.seg {
+                let offset = self.doc.text[..seg.start].chars().count();
+                for c in &seg.changes {
+                    ranges.push((offset + c.start, offset + c.end, c.at));
                 }
-                if bg != current_bg {
-                    if !current.is_empty() {
-                        tail_runs.push((std::mem::take(&mut current), current_bg));
-                    }
-                    current_bg = bg;
-                }
-                current.push(*ch);
             }
-            if !current.is_empty() {
-                tail_runs.push((current, current_bg));
-            }
-            tail.push_str(&block.display);
         }
-
+        let fading = !ranges.is_empty();
         let fade_bucket = (now / 0.06) as u64;
         let cache = &mut self.layout;
 
@@ -819,7 +902,6 @@ impl VoiceApp {
             let body = buffer.as_str();
             let key = (
                 fnv(body.as_bytes()),
-                fnv(tail.as_bytes()),
                 wrap.to_bits(),
                 font_size.to_bits(),
                 if fading { fade_bucket } else { 0 },
@@ -832,26 +914,52 @@ impl VoiceApp {
 
             let mut job = LayoutJob::default();
             job.wrap.max_width = wrap;
-            job.append(
-                body,
-                0.0,
-                TextFormat {
-                    font_id: font_id.clone(),
-                    color,
-                    ..Default::default()
-                },
-            );
-            for (text, bg) in &tail_runs {
+
+            if ranges.is_empty() {
                 job.append(
-                    text,
+                    body,
                     0.0,
                     TextFormat {
                         font_id: font_id.clone(),
                         color,
-                        background: bg.unwrap_or(Color32::TRANSPARENT),
                         ..Default::default()
                     },
                 );
+            } else {
+                let mut run = String::new();
+                let mut run_bg: Option<Color32> = None;
+                for (i, ch) in body.chars().enumerate() {
+                    let bg = change_color(&ranges, i, now);
+                    if bg != run_bg {
+                        if !run.is_empty() {
+                            job.append(
+                                &run,
+                                0.0,
+                                TextFormat {
+                                    font_id: font_id.clone(),
+                                    color,
+                                    background: run_bg.unwrap_or(Color32::TRANSPARENT),
+                                    ..Default::default()
+                                },
+                            );
+                            run.clear();
+                        }
+                        run_bg = bg;
+                    }
+                    run.push(ch);
+                }
+                if !run.is_empty() {
+                    job.append(
+                        &run,
+                        0.0,
+                        TextFormat {
+                            font_id: font_id.clone(),
+                            color,
+                            background: run_bg.unwrap_or(Color32::TRANSPARENT),
+                            ..Default::default()
+                        },
+                    );
+                }
             }
 
             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
@@ -860,7 +968,7 @@ impl VoiceApp {
             galley
         };
 
-        let output = egui::TextEdit::multiline(&mut self.doc.committed)
+        let output = egui::TextEdit::multiline(&mut self.doc.text)
             .id(self.editor_id)
             .frame(egui::Frame::NONE)
             .desired_width(f32::INFINITY)
@@ -874,34 +982,18 @@ impl VoiceApp {
         }
         self.rows = output.galley.rows.len().max(1);
 
-        // 流式文字不在正文缓冲里，点击它会把光标顶到缓冲外，钳回来。
-        let max = self.doc.committed.chars().count();
-        if let Some(range) = output.cursor_range {
-            let p = range.primary.index.0;
-            let s = range.secondary.index.0;
-            if p > max || s > max {
-                let mut state = output.state.clone();
-                state.cursor.set_char_range(Some(egui::text::CCursorRange {
-                    primary: egui::text::CCursor::new(egui::text::CharIndex(p.min(max))),
-                    secondary: egui::text::CCursor::new(egui::text::CharIndex(s.min(max))),
-                    h_pos: None,
-                }));
-                state.store(ui.ctx(), self.editor_id);
-            }
-        }
-
         let idx = output
             .cursor_range
-            .map(|r| r.primary.index.0.min(max))
+            .map(|r| r.primary.index.0)
             .or_else(|| {
                 output
                     .state
                     .cursor
                     .char_range()
-                    .map(|r| r.primary.index.0.min(max))
+                    .map(|r| r.primary.index.0)
             })
             .unwrap_or(0);
-        self.cursor = line_col(&self.doc.committed, idx);
+        self.cursor = line_col(&self.doc.text, idx);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -961,6 +1053,7 @@ impl VoiceApp {
                     }
                     if ui.button("不保存退出").clicked() {
                         self.dirty = false;
+                        self.discard_autosave();
                         close = true;
                     }
                     if ui.button("取消").clicked() {
@@ -1027,17 +1120,28 @@ impl eframe::App for VoiceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.close_confirm {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_confirm = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.dirty && !self.close_confirm {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirm = true;
+            } else if !self.dirty && !self.close_confirm {
+                self.discard_autosave();
+            }
         }
 
         self.drain_events();
         self.hotkeys();
 
         let now = ctx.input(|i| i.time);
-        if self.doc.tick(now) {
+        let cursor = self.cursor_char();
+        let (changed, new_cursor) = self.doc.tick(now, cursor);
+        if changed {
+            self.set_cursor(new_cursor);
             ctx.request_repaint();
+        }
+
+        if self.dirty && self.last_autosave.elapsed() >= Duration::from_secs(3) {
+            self.autosave();
         }
 
         egui::Panel::top("menu").show(ui, |ui| {
@@ -1159,11 +1263,11 @@ fn load_file(path: &std::path::Path) -> std::io::Result<(String, Encoding, &'sta
     Ok((text.replace("\r\n", "\n"), enc, newline))
 }
 
-fn change_color(block: &Block, idx: usize, now: f64) -> Option<Color32> {
+fn change_color(ranges: &[(usize, usize, f64)], idx: usize, now: f64) -> Option<Color32> {
     let mut alpha = 0.0f32;
-    for c in &block.changes {
-        if idx >= c.start && idx < c.end {
-            let age = (now - c.at) as f32;
+    for (start, end, at) in ranges {
+        if idx >= *start && idx < *end {
+            let age = (now - at) as f32;
             let a = (1.0 - age / CHANGE_FADE_S as f32).clamp(0.0, 1.0);
             alpha = alpha.max(a);
         }
