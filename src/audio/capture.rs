@@ -99,7 +99,16 @@ pub fn start(
     let (raw_tx, raw_rx) = bounded::<Vec<f32>>(64);
 
     let err_sink = sink.clone();
-    let on_err = move |e: cpal::Error| err_sink.error(format!("麦克风出错：{e}"));
+    let on_err = move |e: cpal::Error| match e.kind() {
+        // 缓冲抖动和路由变化都是瞬时的，流还在跑，不打扰用户。
+        cpal::ErrorKind::Xrun => {
+            eprintln!("麦克风缓冲抖动：{e}");
+        }
+        cpal::ErrorKind::DeviceChanged => {
+            eprintln!("音频路由变化：{e}");
+        }
+        _ => err_sink.error(format!("麦克风出错：{e}")),
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => {
