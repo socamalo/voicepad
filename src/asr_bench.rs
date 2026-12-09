@@ -15,22 +15,19 @@ use crate::config::SherpaConfig;
 use crate::defaults::{FRAME_LEN, SAMPLE_RATE};
 use crate::local_asr::LocalAsr;
 
-/// 跑一遍，返回 (首字延迟 ms, 总耗时 ms, 每帧最坏耗时 ms, 识别文本)。
-pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<(u128, u128, u128, String)> {
+/// 跑一遍，返回 (首字延迟 ms, 总耗时 ms, 每帧耗时, 识别文本)。
+pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<Measure> {
     let mut asr = LocalAsr::new(cfg)?;
 
     let total_start = Instant::now();
     let mut first_char_ms: Option<u128> = None;
-    let mut worst_frame_us: u128 = 0;
+    let mut frame_us: Vec<u128> = Vec::new();
 
     for frame in samples.chunks(FRAME_LEN) {
         let frame_start = Instant::now();
         asr.accept(frame);
         let partial = asr.partial();
-        let frame_us = frame_start.elapsed().as_micros();
-        if frame_us > worst_frame_us {
-            worst_frame_us = frame_us;
-        }
+        frame_us.push(frame_start.elapsed().as_micros());
         if first_char_ms.is_none() && !partial.trim().is_empty() {
             first_char_ms = Some(total_start.elapsed().as_millis());
         }
@@ -38,12 +35,41 @@ pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<(u128, u128, u128,
 
     let text = asr.finish();
     let total_ms = total_start.elapsed().as_millis();
-    Ok((
-        first_char_ms.unwrap_or(u128::MAX),
+    Ok(Measure {
+        first_char_ms: first_char_ms.unwrap_or(u128::MAX),
         total_ms,
-        worst_frame_us / 1000,
+        frame_us,
         text,
-    ))
+    })
+}
+
+pub struct Measure {
+    pub first_char_ms: u128,
+    pub total_ms: u128,
+    pub frame_us: Vec<u128>,
+    pub text: String,
+}
+
+impl Measure {
+    /// 百分位耗时（微秒）。
+    fn pct_us(&self, p: f64) -> u128 {
+        if self.frame_us.is_empty() {
+            return 0;
+        }
+        let mut v = self.frame_us.clone();
+        v.sort_unstable();
+        let idx = ((v.len() - 1) as f64 * p).round() as usize;
+        v[idx]
+    }
+
+    fn max_us(&self) -> u128 {
+        self.frame_us.iter().copied().max().unwrap_or(0)
+    }
+
+    /// 每帧 10ms，超过这个值的帧会拖累实时性。
+    fn over_budget_frames(&self) -> usize {
+        self.frame_us.iter().filter(|us| **us > 10_000).count()
+    }
 }
 
 /// 命令行入口：`--bench-asr <wav>`
@@ -63,18 +89,31 @@ pub fn run(cfg: &SherpaConfig, path: &Path) -> Result<()> {
 
     // 跑两遍：第一遍含模型加载与预热，第二遍才是稳态速度。
     let _ = measure(cfg, &samples);
-    let (first_ms, total_ms, worst_ms, text) = measure(cfg, &samples)?;
+    let m = measure(cfg, &samples)?;
 
-    let first = if first_ms == u128::MAX {
+    let first = if m.first_char_ms == u128::MAX {
         "（没出字）".to_owned()
     } else {
-        format!("{first_ms} ms")
+        format!("{} ms", m.first_char_ms)
     };
     println!("首字延迟    {first}");
-    println!("总耗时      {total_ms} ms");
-    println!("实时率      {:.3}（越小越快，0.1 表示 10 秒音频 1 秒算完）", total_ms as f32 / 1000.0 / audio_s);
-    println!("每帧最坏    {worst_ms} ms（每帧 10ms，超过就会积压）");
-    println!("识别结果    {text}");
+    println!(
+        "总耗时      {} ms（实时率 {:.3}）",
+        m.total_ms,
+        m.total_ms as f32 / 1000.0 / audio_s
+    );
+    println!(
+        "每帧耗时    p50 {:.2} ms / p95 {:.2} ms / 最大 {:.2} ms",
+        m.pct_us(0.50) as f64 / 1000.0,
+        m.pct_us(0.95) as f64 / 1000.0,
+        m.max_us() as f64 / 1000.0
+    );
+    println!(
+        "超预算帧    {} / {} 帧（每帧 10ms）",
+        m.over_budget_frames(),
+        m.frame_us.len()
+    );
+    println!("识别结果    {}", m.text);
     Ok(())
 }
 

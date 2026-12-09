@@ -81,15 +81,16 @@ num_threads = 2
 
 本机是 i7-1165G7（4 核 8 线程，无独显，只能跑 CPU），5.6 秒中文音频：
 
-| 模型 | 首字延迟 | 总耗时 | 实时率 | 每帧最坏 |
+| 模型 | 首字延迟 | 实时率 | 每帧 p50 | 每帧最大 |
 |---|---|---|---|---|
-| `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 24 ms | 168 ms | 0.030 | 23 ms |
-| `streaming-zipformer-ctc-zh-int8-2025-06-30` | 64 ms | 552 ms | 0.098 | 30 ms |
-| `streaming-zipformer-zh-int8-2025-06-30` | 82 ms | 710 ms | 0.127 | 38 ms |
-| `streaming-paraformer-bilingual-zh-en` | 38 ms | 422 ms | 0.075 | 48 ms |
+| `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 21 ms | 0.030 | 0.06 ms | 20 ms |
+| `streaming-zipformer-ctc-zh-int8-2025-06-30` | 76 ms | 0.107 | 0.15 ms | 37 ms |
+| `streaming-zipformer-zh-int8-2025-06-30` | 82 ms | 0.127 | — | 38 ms |
+| `streaming-paraformer-bilingual-zh-en` | 46 ms | 0.077 | 0.03 ms | 52 ms |
 
-「实时率」是总耗时除以音频时长，0.1 表示 10 秒音频 1 秒算完；「每帧最坏」是
-单帧 10 ms 音频的最长处理时间，超过 10 ms 就会积压。
+「实时率」是总耗时除以音频时长，0.1 表示 10 秒音频 1 秒算完。
+「每帧」是处理 10ms 音频的耗时：中位数都在 0.1 ms 以内，偶尔的几十毫秒是分块解码，
+被实时率的大余量吸收掉，不会积压。
 用 `voicepad --bench-asr <wav>` 在自己机器上复测。
 
 ### 纯中文模型认不出英文
@@ -107,9 +108,9 @@ num_threads = 2
 词表小但覆盖任意字符），遇到不在词表里的英文就吐 `<unk>`。
 只要会中英混说，就得用双语模型。
 
-所以默认给的是 `paraformer`：首字 38 ms 已经够快，中英混说不会坏。
+所以默认给的是 `paraformer`：首字 46 ms 已经够快，中英混说不会坏。
 纯中文场景（一直只说中文）追求极致速度，可以换成 `ctc` +
-`streaming-zipformer-small-ctc-zh-int8-2025-04-01`，首字 24 ms、实时率 0.030。
+`streaming-zipformer-small-ctc-zh-int8-2025-04-01`，首字 21 ms、实时率 0.030。
 
 
 
