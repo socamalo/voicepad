@@ -94,6 +94,66 @@ impl Document {
         (true, cursor)
     }
 
+    /// 本地流式识别返回的是「整段最新假设」，直接替换这一段。
+    pub fn set_segment_text(
+        &mut self,
+        id: u64,
+        text: &str,
+        cursor: usize,
+        follow: bool,
+    ) -> (bool, usize) {
+        if self.seg.as_ref().map(|s| s.id) != Some(id) {
+            let mut sep_at = None;
+            if !self.text.is_empty() && !self.text.ends_with('\n') && !SEPARATOR.is_empty() {
+                self.text.push('\n');
+                sep_at = Some(self.text.len());
+            }
+            let start = self.text.len();
+            self.seg = Some(Segment {
+                id,
+                start,
+                sep_at,
+                target: text.to_owned(),
+                revising: false,
+                changes: Vec::new(),
+                cursor_at_end: follow,
+            });
+            self.text.push_str(text);
+            let start_chars = self.text[..start].chars().count();
+            let cursor = if follow {
+                start_chars + text.chars().count()
+            } else {
+                cursor
+            };
+            return (true, cursor);
+        }
+
+        let seg = self.seg.as_mut().expect("segment exists");
+        seg.cursor_at_end = follow;
+        if self.text[seg.start..] == *text {
+            return (false, cursor);
+        }
+
+        let start_chars = self.text[..seg.start].chars().count();
+        let before_chars = self.text[seg.start..].chars().count();
+        self.text.truncate(seg.start);
+        self.text.push_str(text);
+        seg.target = text.to_owned();
+        seg.changes.clear();
+        let after_chars = text.chars().count();
+
+        let cursor = if follow {
+            start_chars + after_chars
+        } else if cursor >= start_chars + before_chars {
+            start_chars + after_chars
+        } else if cursor >= start_chars {
+            start_chars + (cursor - start_chars).min(after_chars)
+        } else {
+            cursor
+        };
+        (true, cursor)
+    }
+
     /// 这一段说完了，进入修订阶段。
     pub fn begin_revision(&mut self, id: u64, raw: &str) -> bool {
         let Some(seg) = self.seg.as_mut() else {

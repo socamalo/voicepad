@@ -27,6 +27,8 @@ pub struct LlmJob {
 pub enum UiEvent {
     Started { seg: u64 },
     AsrAppend { seg: u64, text: String },
+    /// 本地流式识别：用整段最新假设替换这一段。
+    AsrReplace { seg: u64, text: String },
     SegmentFinal { seg: u64, raw: String },
     RevisionTarget { seg: u64, target: String },
     RevisionDone {

@@ -76,6 +76,17 @@ fn replaces_previous_paragraph_before_segment() {
 }
 
 #[test]
+fn streaming_hypothesis_replaces_segment_text() {
+    let mut doc = Document::new();
+    let (_, cursor) = doc.set_segment_text(1, "中午吃", 0, true);
+    assert_eq!(doc.text, "中午吃");
+    let (changed, cursor) = doc.set_segment_text(1, "中午吃饭就是八合里", cursor, true);
+    assert!(changed);
+    assert_eq!(doc.text, "中午吃饭就是八合里");
+    assert_eq!(cursor, 9);
+}
+
+#[test]
 fn settle_keeps_current_text() {
     let mut doc = Document::new();
     doc.asr_append(1, "还没说完", 0, true);

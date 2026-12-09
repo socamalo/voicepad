@@ -390,6 +390,23 @@ impl VoiceApp {
                     self.status = "识别中".to_owned();
                 }
             }
+            UiEvent::AsrReplace { seg, text } => {
+                self.max_seg = self.max_seg.max(seg);
+                if seg < self.min_seg {
+                    return;
+                }
+                let range = self.cursor_range();
+                let follow = self.follow_cursor(range);
+                let cursor = self.cursor_char();
+                let (changed, new_cursor) = self.doc.set_segment_text(seg, &text, cursor, follow);
+                if changed {
+                    if follow {
+                        self.set_cursor(new_cursor);
+                    }
+                    self.dirty = true;
+                    self.status = "识别中".to_owned();
+                }
+            }
             UiEvent::SegmentFinal { seg, raw } => {
                 self.max_seg = self.max_seg.max(seg);
                 if seg < self.min_seg {
