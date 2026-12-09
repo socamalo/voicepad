@@ -2,6 +2,7 @@
 
 mod app;
 mod asr;
+mod asr_bench;
 mod audio;
 mod bench;
 mod config;
@@ -23,6 +24,7 @@ enum Mode {
     CheckConfig,
     Devices,
     Bench,
+    BenchAsr(PathBuf),
     Transcribe(PathBuf),
 }
 
@@ -50,6 +52,12 @@ fn run() -> Result<()> {
             "--check-config" => mode = Mode::CheckConfig,
             "--devices" => mode = Mode::Devices,
             "--bench" => mode = Mode::Bench,
+            "--bench-asr" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    mode = Mode::BenchAsr(PathBuf::from(p));
+                }
+            }
             "--transcribe-file" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -73,6 +81,14 @@ fn run() -> Result<()> {
         Mode::CheckConfig => check_config(&config_path),
         Mode::Devices => list_devices(),
         Mode::Bench => bench::run(),
+        Mode::BenchAsr(path) => {
+            let cfg = config::load(&config_path)?.resolve()?;
+            let sherpa = cfg
+                .sherpa
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("配置里缺少 [sherpa] 段"))?;
+            asr_bench::run(sherpa, &path)
+        }
         Mode::Transcribe(path) => {
             let cfg = config::load(&config_path)?.resolve()?;
             let rt = tokio::runtime::Runtime::new()?;
@@ -134,10 +150,14 @@ fn check_config(path: &Path) -> Result<()> {
             config::Backend::Sherpa => {
                 if let Some(s) = &resolved.sherpa {
                     println!("  识别  sherpa / {}（本机，{} 线程）", s.model, s.num_threads);
-                    println!("  encoder  {}", s.encoder);
-                    println!("  decoder  {}", s.decoder);
-                    if !s.joiner.is_empty() {
-                        println!("  joiner   {}", s.joiner);
+                    if s.model == "ctc" {
+                        println!("  模型   {}", s.ctc_model);
+                    } else {
+                        println!("  encoder  {}", s.encoder);
+                        println!("  decoder  {}", s.decoder);
+                        if !s.joiner.is_empty() {
+                            println!("  joiner   {}", s.joiner);
+                        }
                     }
                     println!("  tokens   {}", s.tokens);
                 }
@@ -205,7 +225,8 @@ fn print_help() {
            voicepad --check-config           检查配置文件\n\
            voicepad --devices                列出麦克风并试开一次\n\
            voicepad --transcribe-file <wav>  无界面跑一遍识别 + 修订\n\
-           voicepad --bench                  性能基准\n\
+           voicepad --bench                  界面性能基准\n\
+           voicepad --bench-asr <wav>        本机识别延迟基准\n\
            voicepad --config <path>          指定配置文件\n"
     );
 }

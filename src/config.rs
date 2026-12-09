@@ -40,9 +40,12 @@ pub struct SherpaSection {
     /// `paraformer` 或 `zipformer`。
     #[serde(default = "default_sherpa_model")]
     pub model: String,
-    /// 模型目录；填了它就不必逐个写下面四个路径，程序自己找。
+    /// 模型目录；填了它就不必逐个写下面几个路径，程序自己找。
     #[serde(default)]
     pub dir: String,
+    /// CTC 模型只有一个 onnx 文件，路径填这里。
+    #[serde(default)]
+    pub ctc_model: String,
     #[serde(default)]
     pub encoder: String,
     #[serde(default)]
@@ -89,6 +92,7 @@ pub enum Backend {
 #[derive(Debug, Clone)]
 pub struct SherpaConfig {
     pub model: String,
+    pub ctc_model: String,
     pub encoder: String,
     pub decoder: String,
     pub joiner: String,
@@ -132,6 +136,7 @@ impl Config {
         let s = self.sherpa.as_ref()?;
         let mut cfg = SherpaConfig {
             model: s.model.trim().to_ascii_lowercase(),
+            ctc_model: s.ctc_model.trim().to_owned(),
             encoder: s.encoder.trim().to_owned(),
             decoder: s.decoder.trim().to_owned(),
             joiner: s.joiner.trim().to_owned(),
@@ -157,26 +162,39 @@ impl Config {
                         .to_owned(),
                 ),
                 Some(s) => {
-                    if s.model != "paraformer" && s.model != "zipformer" {
-                        errs.push("sherpa.model 只能是 paraformer 或 zipformer".to_owned());
+                    if !matches!(s.model.as_str(), "ctc" | "paraformer" | "zipformer") {
+                        errs.push("sherpa.model 只能是 ctc、paraformer 或 zipformer".to_owned());
                     }
-                    for (name, path) in [
-                        ("encoder", &s.encoder),
-                        ("decoder", &s.decoder),
-                        ("tokens", &s.tokens),
-                    ] {
-                        if path.trim().is_empty() {
-                            errs.push(format!("sherpa.{name} 没有找到（检查 sherpa.dir）"));
-                        } else if !Path::new(path).exists() {
-                            errs.push(format!("sherpa.{name} 指向的文件不存在：{path}"));
+                    if s.model == "ctc" {
+                        // CTC 模型只有一个 onnx 文件，外加词表。
+                        for (name, path) in [("ctc_model", &s.ctc_model), ("tokens", &s.tokens)] {
+                            if path.trim().is_empty() {
+                                errs.push(format!("sherpa.{name} 没有找到（检查 sherpa.dir）"));
+                            } else if !Path::new(path).exists() {
+                                errs.push(format!("sherpa.{name} 指向的文件不存在：{path}"));
+                            }
                         }
-                    }
-                    if s.model == "zipformer" && !s.joiner.trim().is_empty() {
-                        if !Path::new(&s.joiner).exists() {
-                            errs.push(format!(
-                                "sherpa.joiner 指向的文件不存在：{}",
-                                s.joiner
-                            ));
+                    } else {
+                        for (name, path) in [
+                            ("encoder", &s.encoder),
+                            ("decoder", &s.decoder),
+                            ("tokens", &s.tokens),
+                        ] {
+                            if path.trim().is_empty() {
+                                errs.push(format!("sherpa.{name} 没有找到（检查 sherpa.dir）"));
+                            } else if !Path::new(path).exists() {
+                                errs.push(format!("sherpa.{name} 指向的文件不存在：{path}"));
+                            }
+                        }
+                        if s.model == "zipformer" {
+                            if s.joiner.trim().is_empty() {
+                                errs.push("sherpa.joiner 没有找到（检查 sherpa.dir）".to_owned());
+                            } else if !Path::new(&s.joiner).exists() {
+                                errs.push(format!(
+                                    "sherpa.joiner 指向的文件不存在：{}",
+                                    s.joiner
+                                ));
+                            }
                         }
                     }
                     if s.num_threads < 1 || s.num_threads > 8 {
@@ -282,6 +300,10 @@ fn fill_from_dir(dir: &str, cfg: &mut SherpaConfig) {
     }
     if cfg.joiner.trim().is_empty() {
         cfg.joiner = pick("joiner").unwrap_or_default();
+    }
+    // CTC 模型就一个文件，叫 model.int8.onnx。
+    if cfg.ctc_model.trim().is_empty() {
+        cfg.ctc_model = pick("model").unwrap_or_default();
     }
     if cfg.tokens.trim().is_empty() {
         if let Some(tokens) = files.iter().find(|f| f.eq_ignore_ascii_case("tokens.txt")) {
@@ -396,6 +418,7 @@ mod tests {
             sherpa: Some(SherpaSection {
                 model: "paraformer".into(),
                 dir: String::new(),
+                ctc_model: String::new(),
                 encoder: "C:/nope/encoder.onnx".into(),
                 decoder: "C:/nope/decoder.onnx".into(),
                 joiner: String::new(),
@@ -412,5 +435,39 @@ mod tests {
         let errs = cfg.validate();
         assert!(errs.iter().any(|e| e.contains("encoder")), "{errs:?}");
         assert!(!errs.iter().any(|e| e.contains("asr.api_key")), "{errs:?}");
+    }
+
+    #[test]
+    fn ctc_backend_wants_one_model_file() {
+        let cfg = Config {
+            asr: AsrSection {
+                backend: "sherpa".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+            },
+            sherpa: Some(SherpaSection {
+                model: "ctc".into(),
+                dir: String::new(),
+                ctc_model: "C:/nope/model.int8.onnx".into(),
+                encoder: String::new(),
+                decoder: String::new(),
+                joiner: String::new(),
+                tokens: "C:/nope/tokens.txt".into(),
+                num_threads: 2,
+            }),
+            llm: LlmSection {
+                base_url: "https://api.minimax.cn/v1".into(),
+                api_key: "x".into(),
+                model: "MiniMax-M3.1-Flash".into(),
+                system_prompt_extra: String::new(),
+            },
+        };
+        let errs = cfg.validate();
+        // CTC 不需要 encoder/decoder/joiner，只报模型文件与词表。
+        assert!(errs.iter().any(|e| e.contains("ctc_model")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("tokens")), "{errs:?}");
+        assert!(!errs.iter().any(|e| e.contains("encoder")), "{errs:?}");
+        assert!(!errs.iter().any(|e| e.contains("joiner")), "{errs:?}");
     }
 }

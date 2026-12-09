@@ -44,13 +44,13 @@ target\release\voicepad.exe
 | `--devices` | 列出麦克风并试开一次 |
 | `--transcribe-file <wav>` | 无界面跑一遍识别 + 修订，用来验证密钥与网络 |
 | `--bench` | 排版性能基准 |
+| `--bench-asr <wav>` | 本机识别延迟基准（首字延迟、实时率、每帧最坏耗时） |
 
 ## 本机识别（sherpa-onnx）
 
 默认走云端 MiniMax。想彻底离线、而且首字更快，可以换成本机 sherpa-onnx 流式识别：
 
-1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型，推荐
-   `sherpa-onnx-streaming-paraformer-bilingual-zh-en`（中英双语，真流式，边说边出字）。
+1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型。
 2. 在 `config.toml` 里改：
 
 ```toml
@@ -59,17 +59,39 @@ backend = "sherpa"
 # 其余字段用不到，可以留着
 
 [sherpa]
-model       = "paraformer"        # zipformer 需要另外补 joiner
-dir         = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en"
+model       = "ctc"               # ctc / zipformer / paraformer
+dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-zh-int8-2025-06-30"
 num_threads = 2
 ```
 
-只填 `dir` 就够了，程序会在目录里找 `encoder*.onnx`、`decoder*.onnx`、`tokens.txt`
-（zipformer 还找 `joiner*.onnx`），优先用 int8 版本。
-`voicepad --check-config` 会打印实际解析到的文件路径。
+只填 `dir` 就够了，程序会在目录里找模型文件和 `tokens.txt`：
+
+| `model` | 目录里的文件 | 说明 |
+|---|---|---|
+| `ctc` | `model*.onnx` + `tokens.txt` | 流式 Zipformer2 CTC，纯中文，最快 |
+| `zipformer` | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | 流式 Zipformer，纯中文 |
+| `paraformer` | `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | 流式 Paraformer，中英双语 |
+
+有 int8 版本时优先用 int8。`voicepad --check-config` 会打印实际解析到的文件路径。
 
 本机识别走的是 sherpa-onnx 的 C API（DLL 由构建脚本自动放到 exe 旁边），
 不需要联网，也不消耗云端额度。
+
+### 速度实测
+
+本机是 i7-1165G7（4 核 8 线程，无独显，只能跑 CPU），5.6 秒中文音频：
+
+| 模型 | 首字延迟 | 总耗时 | 实时率 | 每帧最坏 |
+|---|---|---|---|---|
+| `streaming-zipformer-small-ctc-zh-int8-2025-04-01` | 24 ms | 168 ms | 0.030 | 23 ms |
+| `streaming-zipformer-ctc-zh-int8-2025-06-30` | 64 ms | 552 ms | 0.098 | 30 ms |
+| `streaming-zipformer-zh-int8-2025-06-30` | 82 ms | 710 ms | 0.127 | 38 ms |
+| `streaming-paraformer-bilingual-zh-en` | 38 ms | 422 ms | 0.075 | 48 ms |
+
+「实时率」是总耗时除以音频时长，0.1 表示 10 秒音频 1 秒算完；「每帧最坏」是
+单帧 10 ms 音频的最长处理时间，超过 10 ms 就会积压。
+用 `voicepad --bench-asr <wav>` 在自己机器上复测。
+
 
 ## 保存
 

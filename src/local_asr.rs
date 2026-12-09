@@ -23,6 +23,11 @@ impl LocalAsr {
                 config.model_config.transducer.decoder = Some(cfg.decoder.clone());
                 config.model_config.transducer.joiner = Some(cfg.joiner.clone());
             }
+            "ctc" => {
+                // CTC 模型把 encoder/decoder 打包在一个 onnx 里，
+                // 走 zipformer2_ctc 这条路；它不需要 encoder/decoder/joiner。
+                config.model_config.zipformer2_ctc.model = Some(cfg.ctc_model.clone());
+            }
             _ => {
                 config.model_config.paraformer.encoder = Some(cfg.encoder.clone());
                 config.model_config.paraformer.decoder = Some(cfg.decoder.clone());
