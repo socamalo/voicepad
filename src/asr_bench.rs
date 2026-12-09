@@ -36,7 +36,7 @@ pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<Measure> {
         }
     }
 
-    let text = asr.finish();
+    let text = asr.finish_audio();
     let total_ms = total_start.elapsed().as_millis();
     Ok(Measure {
         first_char_ms: first_char_ms.unwrap_or(u128::MAX),

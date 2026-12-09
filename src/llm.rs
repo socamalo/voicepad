@@ -134,6 +134,7 @@ impl LlmClient {
 
 /// 流式过程中从已经收到的原文里取出【本段】块的内容。
 fn partial_cur(raw: &str) -> String {
+    let raw = normalize_tags(raw);
     const OPEN: &str = "<本段>";
     const CLOSE: &str = "</本段>";
     if let Some(start) = raw.find(OPEN) {
@@ -149,7 +150,15 @@ fn partial_cur(raw: &str) -> String {
         return String::new();
     }
     // 模型没按格式输出：整段当本段
-    prompt::sanitize(raw)
+    prompt::sanitize(&raw)
+}
+
+/// 模型偶尔会把 `【本段】` 当成标签，统一成半角尖括号再解析。
+fn normalize_tags(raw: &str) -> String {
+    raw.replace("【本段】", "<本段>")
+        .replace("【/本段】", "</本段>")
+        .replace("【上一段】", "<上一段>")
+        .replace("【/上一段】", "</上一段>")
 }
 
 /// 流式输出可能停在 `<` / `</本` 这种半个标签上，先截掉，避免闪出来。
@@ -172,8 +181,8 @@ fn finish(raw: &str, prev_snapshot: &str, raw_asr: &str, truncated: bool) -> Rev
         };
     }
 
-    let block_cur = prompt::extract_block(raw, "本段").map(|s| prompt::sanitize(&s));
-    let block_prev = prompt::extract_block(raw, "上一段").map(|s| prompt::sanitize(&s));
+    let block_cur = prompt::extract_block(&normalize_tags(raw), "本段").map(|s| prompt::sanitize(&s));
+    let block_prev = prompt::extract_block(&normalize_tags(raw), "上一段").map(|s| prompt::sanitize(&s));
 
     let cur = match block_cur {
         Some(c) => c,
@@ -248,6 +257,19 @@ mod tests {
         assert_eq!(partial_cur("<本段>\n你好。\n</本"), "你好。");
         assert_eq!(partial_cur("<本段>\n你好。\n<"), "你好。");
         assert_eq!(partial_cur("你好。"), "你好。");
+    }
+
+    #[test]
+    fn accepts_fullwidth_brackets() {
+        assert_eq!(partial_cur("【本段】\n你好"), "你好");
+        let out = finish(
+            "【本段】\n你好。\n【/本段】\n【上一段】\n旧文。\n【/上一段】",
+            "旧文。",
+            "raw",
+            false,
+        );
+        assert_eq!(out.cur, "你好。");
+        assert_eq!(out.prev_change, None);
     }
 
     #[test]

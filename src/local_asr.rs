@@ -63,8 +63,21 @@ impl LocalAsr {
             .unwrap_or_default()
     }
 
-    /// 这一段说完了：补完尾部再取最终文本，然后清空准备下一段。
+    /// 这一段说完了：把尾部解码完，取最终文本，然后清空准备下一段。
+    /// 注意不要调用 `input_finished`——流还要继续用。
     pub fn finish(&mut self) -> String {
+        self.pad_tail();
+        while self.recognizer.is_ready(&self.stream) {
+            self.recognizer.decode(&self.stream);
+        }
+        let text = self.partial();
+        self.reset();
+        text
+    }
+
+    /// 整段音频喂完（文件转写）：补完尾部上下文再取文本。
+    pub fn finish_audio(&mut self) -> String {
+        self.pad_tail();
         self.stream.input_finished();
         while self.recognizer.is_ready(&self.stream) {
             self.recognizer.decode(&self.stream);
@@ -72,6 +85,12 @@ impl LocalAsr {
         let text = self.partial();
         self.reset();
         text
+    }
+
+    /// 流式模型最后一块需要右上下文，补 300ms 静音，否则尾部几个字会被吞掉。
+    fn pad_tail(&mut self) {
+        let pad = [0.0f32; 8000];
+        self.stream.accept_waveform(16000, &pad);
     }
 
     pub fn reset(&mut self) {

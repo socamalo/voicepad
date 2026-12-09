@@ -224,10 +224,13 @@ fn worker_loop(
             segmenter.push_frame(&frame, &mut events);
 
             if let Some(asr) = local.as_mut() {
+                // 每一帧都喂给识别器：段起点之前的半秒预录里就有开头的字，
+                // 只在开段后才喂会把第一个字切掉。
+                asr.accept(&frame);
+
                 for ev in events.drain(..) {
                     match ev {
                         AudioEvent::Started { seg } => {
-                            asr.reset();
                             current_seg = Some(seg);
                             last_partial.clear();
                             let _ = sink.ui_tx.send(UiEvent::Started { seg });
@@ -243,7 +246,6 @@ fn worker_loop(
                 }
 
                 if let Some(seg) = current_seg {
-                    asr.accept(&frame);
                     let partial = asr.partial();
                     if partial != last_partial {
                         last_partial = partial.clone();

@@ -161,7 +161,7 @@ pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
             let _ = std::io::stdout().flush();
         }
     }
-    let text = asr.finish();
+    let text = asr.finish_audio();
     println!("\n识别完成（{}ms）：{text}", t0.elapsed().as_millis());
     if text.trim().is_empty() {
         return Ok(());
