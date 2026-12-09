@@ -205,6 +205,7 @@ fn worker_loop(
     };
     let mut current_seg: Option<u64> = None;
     let mut last_partial = String::new();
+    let mut idle_frames: u32 = 0;
     let mut last_ms = u32::MAX;
     let mut acc: Vec<f32> = Vec::with_capacity(FRAME_LEN * 8);
     let mut events: Vec<AudioEvent> = Vec::new();
@@ -246,6 +247,7 @@ fn worker_loop(
                 }
 
                 if let Some(seg) = current_seg {
+                    idle_frames = 0;
                     let partial = asr.partial();
                     if partial != last_partial {
                         last_partial = partial.clone();
@@ -253,6 +255,13 @@ fn worker_loop(
                             let _ = sink.ui_tx.send(UiEvent::AsrReplace { seg, text: partial });
                         }
                         sink.notify();
+                    }
+                } else {
+                    // 长时间没说话：把流清掉，别让静音一直堆着占 CPU。
+                    idle_frames += 1;
+                    if idle_frames >= 500 {
+                        asr.reset();
+                        idle_frames = 0;
                     }
                 }
             } else {
