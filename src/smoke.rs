@@ -1,0 +1,158 @@
+//! 命令行冒烟：把一段 WAV 走完整的「分段 → 识别 → 修订」链路，验证真实接口。
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::asr::AsrClient;
+use crate::audio::resample::Resampler;
+use crate::audio::vad::{AudioEvent, Segmenter};
+use crate::audio::wav;
+use crate::config::Resolved;
+use crate::defaults::*;
+use crate::editor::Document;
+use crate::llm::LlmClient;
+
+pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
+    let (samples, rate) = read_wav(path)?;
+    let samples = if rate != SAMPLE_RATE {
+        Resampler::new(rate, SAMPLE_RATE).process(&samples)
+    } else {
+        samples
+    };
+    println!(
+        "读取 {} 秒音频，开始分段识别…",
+        samples.len() as f32 / SAMPLE_RATE as f32
+    );
+
+    let mut segmenter = Segmenter::new(SILENCE_DEFAULT_S);
+    let mut events = Vec::new();
+    for frame in samples.chunks(FRAME_LEN) {
+        segmenter.push_frame(frame, &mut events);
+    }
+    segmenter.flush(&mut events);
+
+    let asr = AsrClient::new(&cfg.asr);
+    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra);
+    let mut texts: std::collections::HashMap<u64, String> = Default::default();
+    let mut doc = Document::new();
+
+    for ev in events {
+        match ev {
+            AudioEvent::Started { seg } => println!("\n── 第 {seg} 段 ──"),
+            AudioEvent::Chunk { seg, samples } => {
+                let wav = wav::encode_pcm16(&samples, SAMPLE_RATE);
+                let t0 = std::time::Instant::now();
+                let mut first = true;
+                let res = asr
+                    .transcribe(wav, |delta| {
+                        if first {
+                            first = false;
+                            print!("[首字 {}ms] ", t0.elapsed().as_millis());
+                        }
+                        print!("{delta}");
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    })
+                    .await;
+                match res {
+                    Ok(text) => {
+                        texts.entry(seg).or_default().push_str(&text);
+                    }
+                    Err(e) => println!("\n识别失败：{e:#}"),
+                }
+            }
+            AudioEvent::SegmentEnd { seg, samples: _ } => {
+                let raw = texts.remove(&seg).unwrap_or_default();
+                println!("\n原文：{raw}");
+                if raw.trim().is_empty() {
+                    continue;
+                }
+
+                let prev = doc.last_paragraph();
+                let prev_for_request = if prev.chars().count() > PREV_MAX_CHARS {
+                    String::new()
+                } else {
+                    prev
+                };
+                let committed: Vec<char> = doc.committed.chars().collect();
+                let cut = committed
+                    .len()
+                    .saturating_sub(prev_for_request.chars().count());
+                let from = cut.saturating_sub(CONTEXT_CHARS);
+                let context: String = committed[from..cut.min(committed.len())].iter().collect();
+
+                let t0 = std::time::Instant::now();
+                let mut first = true;
+                let res = llm
+                    .revise(&context, &prev_for_request, &raw, |cur| {
+                        if first {
+                            first = false;
+                            print!("\n修订首字 {}ms：", t0.elapsed().as_millis());
+                        }
+                        print!("\r修订：{cur}");
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    })
+                    .await;
+
+                match res {
+                    Ok(outcome) => {
+                        if let Some(new_prev) = &outcome.prev_change {
+                            let _ = doc.replace_last_paragraph(&prev_for_request, new_prev);
+                            println!("\n（上一段改为：{new_prev}）");
+                        }
+                        if !outcome.cur.trim().is_empty() {
+                            doc.append_committed(&outcome.cur);
+                        }
+                        println!("\n修订：{}", outcome.cur);
+                        if outcome.truncated {
+                            println!("（输出异常，已保留原文）");
+                        }
+                    }
+                    Err(e) => {
+                        doc.append_committed(&raw);
+                        println!("\n修订失败：{e:#}，保留原文");
+                    }
+                }
+            }
+        }
+    }
+
+    println!("\n\n──── 全文 ────\n{}", doc.committed);
+    Ok(())
+}
+
+fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader = hound::WavReader::open(path)
+        .with_context(|| format!("打不开 {}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+
+    let mono: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => {
+            let raw: Vec<f32> = reader.samples::<f32>().filter_map(|s| s.ok()).collect();
+            downmix(&raw, channels)
+        }
+        hound::SampleFormat::Int => {
+            let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            let raw: Vec<f32> = reader
+                .samples::<i32>()
+                .filter_map(|s| s.ok())
+                .map(|v| v as f32 / max)
+                .collect();
+            downmix(&raw, channels)
+        }
+    };
+
+    Ok((mono, spec.sample_rate))
+}
+
+fn downmix(data: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return data.to_vec();
+    }
+    data.chunks(channels)
+        .map(|c| c.iter().sum::<f32>() / channels as f32)
+        .collect()
+}

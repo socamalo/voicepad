@@ -1,0 +1,1153 @@
+//! 主界面：顶栏、编辑器、状态栏，以及和后台管线的对接。
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crossbeam_channel::{Receiver, Sender};
+use egui::text::{LayoutJob, TextFormat};
+use egui::widgets::text_edit::{TextBuffer, TextEditState};
+use egui::{Color32, FontId};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::audio::capture::{self, AudioSession};
+use crate::config;
+use crate::config::{Resolved, Settings};
+use crate::defaults::*;
+use crate::editor::{Block, Document};
+use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
+
+#[derive(Default)]
+struct LayoutCache {
+    key: Option<(u64, u32, u32)>,
+    galley: Option<Arc<egui::Galley>>,
+}
+
+#[derive(Default)]
+struct Find {
+    open: bool,
+    replace: bool,
+    query: String,
+    replacement: String,
+}
+
+struct Pending {
+    seg: u64,
+    raw: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Gbk,
+}
+
+pub struct VoiceApp {
+    settings: Settings,
+    settings_path: PathBuf,
+
+    doc: Document,
+    file: Option<PathBuf>,
+    encoding: Encoding,
+    newline: &'static str,
+    dirty: bool,
+
+    font_size: f32,
+    layout: LayoutCache,
+    editor_id: egui::Id,
+    rows: usize,
+    follow: bool,
+    highlight: bool,
+    cursor: (usize, usize),
+
+    asr_tx: UnboundedSender<AsrJob>,
+    llm_tx: UnboundedSender<LlmJob>,
+    ui_tx: Sender<UiEvent>,
+    ui_rx: Receiver<UiEvent>,
+    ctx: egui::Context,
+
+    revision_queue: VecDeque<Pending>,
+    revision_busy: bool,
+
+    audio: Option<AudioSession>,
+    silence_ms: Arc<AtomicU32>,
+    devices: Vec<String>,
+    device: Option<String>,
+    muted: bool,
+
+    status: String,
+    error: String,
+    latency_asr: Option<u64>,
+    latency_llm: Option<u64>,
+
+    max_seg: u64,
+    min_seg: u64,
+
+    find: Find,
+    close_confirm: bool,
+}
+
+impl VoiceApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: Resolved,
+        config_path: PathBuf,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
+
+        let settings_path = config::settings_path(&config_path);
+        let settings = config::load_settings(&settings_path);
+
+        let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+        let (asr_tx, asr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (llm_tx, llm_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        pipeline::spawn_asr(
+            &handle,
+            cfg.asr.clone(),
+            ui_tx.clone(),
+            asr_rx,
+            cc.egui_ctx.clone(),
+        );
+        pipeline::spawn_llm(
+            &handle,
+            cfg.llm.clone(),
+            cfg.system_prompt_extra.clone(),
+            ui_tx.clone(),
+            llm_rx,
+            cc.egui_ctx.clone(),
+        );
+
+        let devices = capture::list_devices();
+        let device = capture::default_device_name().or_else(|| devices.first().cloned());
+        let silence_ms = Arc::new(AtomicU32::new((settings.silence_commit_s * 1000.0) as u32));
+
+        let mut app = Self {
+            settings,
+            settings_path,
+            doc: Document::new(),
+            file: None,
+            encoding: Encoding::Utf8,
+            newline: "\n",
+            dirty: false,
+            font_size: 17.0,
+            layout: LayoutCache::default(),
+            editor_id: egui::Id::unique("voicepad-editor"),
+            rows: 1,
+            follow: true,
+            highlight: true,
+            cursor: (1, 1),
+            asr_tx,
+            llm_tx,
+            ui_tx,
+            ui_rx,
+            ctx: cc.egui_ctx.clone(),
+            revision_queue: VecDeque::new(),
+            revision_busy: false,
+            audio: None,
+            silence_ms,
+            devices,
+            device,
+            muted: true,
+            status: "已静音".to_owned(),
+            error: String::new(),
+            latency_asr: None,
+            latency_llm: None,
+            max_seg: 0,
+            min_seg: 0,
+            find: Find::default(),
+            close_confirm: false,
+        };
+        app.resume_audio();
+        app.spawn_demo();
+        app
+    }
+
+    /// 仅用于开发调试：VOICEPAD_DEMO=1 时模拟一段语音与修订，方便在没有麦克风的机器上看界面。
+    fn spawn_demo(&self) {
+        if std::env::var("VOICEPAD_DEMO").is_err() {
+            return;
+        }
+        let tx = self.ui_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let seg = 9001;
+            let raw = "中午吃饭就是把合理，八是数字的八，合是合作的何，里是公里的里。";
+            let _ = tx.send(UiEvent::Started { seg });
+            for ch in raw.chars() {
+                let _ = tx.send(UiEvent::AsrAppend {
+                    seg,
+                    text: ch.to_string(),
+                });
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(70));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let target = "中午吃饭就是八合里。";
+            let mut acc = String::new();
+            for ch in target.chars() {
+                acc.push(ch);
+                let _ = tx.send(UiEvent::RevisionTarget {
+                    seg,
+                    target: acc.clone(),
+                });
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(110));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = tx.send(UiEvent::RevisionDone {
+                seg,
+                prev_new: String::new(),
+                prev_snapshot: String::new(),
+                cur: target.to_owned(),
+                truncated: false,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    // ── 麦克风 ──────────────────────────────────────────────
+
+    fn resume_audio(&mut self) {
+        if self.audio.is_some() {
+            return;
+        }
+        let sink = capture::Sink {
+            asr_tx: self.asr_tx.clone(),
+            ui_tx: self.ui_tx.clone(),
+            ctx: self.ctx.clone(),
+        };
+        match capture::start(self.device.as_deref(), self.silence_ms.clone(), sink) {
+            Ok(session) => {
+                self.audio = Some(session);
+                self.muted = false;
+                self.status = "监听中".to_owned();
+                self.error.clear();
+            }
+            Err(e) => {
+                self.muted = true;
+                self.status = "已静音".to_owned();
+                self.error = format!("麦克风启动失败：{e:#}");
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn stop_audio(&mut self) {
+        if let Some(session) = self.audio.take() {
+            session.stop();
+        }
+        self.muted = true;
+        self.status = "已静音".to_owned();
+        self.ctx.request_repaint();
+    }
+
+    fn toggle_mute(&mut self) {
+        if self.muted {
+            self.resume_audio();
+        } else {
+            self.stop_audio();
+        }
+    }
+
+    // ── 事件 ────────────────────────────────────────────────
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            self.apply(ev);
+        }
+    }
+
+    fn apply(&mut self, ev: UiEvent) {
+        let now = self.ctx.input(|i| i.time);
+        match ev {
+            UiEvent::Started { seg } => {
+                self.max_seg = self.max_seg.max(seg);
+                if seg >= self.min_seg {
+                    self.status = "识别中".to_owned();
+                }
+            }
+            UiEvent::AsrAppend { seg, text } => {
+                self.max_seg = self.max_seg.max(seg);
+                if seg < self.min_seg {
+                    return;
+                }
+                if self.doc.asr_append(seg, &text, now) {
+                    self.dirty = true;
+                    self.status = "识别中".to_owned();
+                }
+            }
+            UiEvent::SegmentFinal { seg, raw } => {
+                self.max_seg = self.max_seg.max(seg);
+                if seg < self.min_seg {
+                    return;
+                }
+                if raw.trim().is_empty() {
+                    self.doc.blocks.retain(|b| b.seg != seg);
+                    self.status = "监听中".to_owned();
+                    return;
+                }
+                self.doc.begin_revision(seg, &raw, now);
+                self.revision_queue.push_back(Pending { seg, raw });
+                self.status = "修订中".to_owned();
+                self.pump_revision();
+            }
+            UiEvent::RevisionTarget { seg, target } => {
+                if seg >= self.min_seg {
+                    self.doc.set_target(seg, &target);
+                }
+            }
+            UiEvent::RevisionDone {
+                seg,
+                prev_new,
+                prev_snapshot,
+                cur,
+                truncated,
+            } => {
+                if seg >= self.min_seg {
+                    let before = self.doc.committed.clone();
+                    if !prev_snapshot.trim().is_empty() && prev_new != prev_snapshot {
+                        let _ = self.doc.replace_last_paragraph(&prev_snapshot, &prev_new);
+                    }
+                    self.doc.finish_block(seg, &cur);
+                    self.push_undo_snapshot(&before);
+                    self.dirty = true;
+                    self.status = "监听中".to_owned();
+                    if truncated {
+                        self.error = "修订未完成，已保留原文".to_owned();
+                    }
+                }
+                self.revision_busy = false;
+                self.pump_revision();
+            }
+            UiEvent::FirstTokenAsr { ms } => self.latency_asr = Some(ms),
+            UiEvent::FirstTokenLlm { ms } => self.latency_llm = Some(ms),
+            UiEvent::Error { msg } => self.error = msg,
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn pump_revision(&mut self) {
+        if self.revision_busy {
+            return;
+        }
+        let Some(pending) = self.revision_queue.pop_front() else {
+            return;
+        };
+
+        let prev = self.doc.last_paragraph();
+        let prev_for_request = if prev.chars().count() > PREV_MAX_CHARS {
+            String::new()
+        } else {
+            prev
+        };
+
+        let committed_chars: Vec<char> = self.doc.committed.chars().collect();
+        let cut = committed_chars
+            .len()
+            .saturating_sub(prev_for_request.chars().count());
+        let take_from = cut.saturating_sub(CONTEXT_CHARS);
+        let context: String = committed_chars[take_from..cut.min(committed_chars.len())]
+            .iter()
+            .collect();
+
+        let job = LlmJob {
+            seg: pending.seg,
+            raw: pending.raw,
+            context,
+            prev: prev_for_request,
+        };
+        if self.llm_tx.send(job).is_ok() {
+            self.revision_busy = true;
+        }
+    }
+
+    fn drop_pending(&mut self) {
+        self.doc.blocks.clear();
+        self.revision_queue.clear();
+        self.min_seg = self.max_seg + 1;
+    }
+
+    // ── 文件 ────────────────────────────────────────────────
+
+    fn settle_blocks(&mut self) {
+        let before = self.doc.committed.clone();
+        let blocks = std::mem::take(&mut self.doc.blocks);
+        if blocks.is_empty() {
+            return;
+        }
+        for b in blocks {
+            if !b.display.trim().is_empty() {
+                self.doc.append_committed(&b.display);
+            }
+        }
+        self.push_undo_snapshot(&before);
+    }
+
+    /// 语音写入正文是一次程序化改动，egui 只在获得焦点时记录撤销点，
+    /// 所以这里手动把改动前的文本压进撤销栈。
+    fn push_undo_snapshot(&mut self, before: &str) {
+        let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(
+            egui::text::CharIndex(before.chars().count()),
+        ));
+        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(cursor, before.to_owned()));
+        state.set_undoer(undoer);
+        state.store(&self.ctx, self.editor_id);
+    }
+
+    fn reset_undo(&mut self) {
+        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        state.clear_undoer();
+        state.store(&self.ctx, self.editor_id);
+    }
+
+    fn new_doc(&mut self) {
+        self.settle_blocks();
+        self.doc = Document::new();
+        self.file = None;
+        self.dirty = false;
+        self.layout = LayoutCache::default();
+        self.drop_pending();
+        self.reset_undo();
+        self.status = if self.muted { "已静音" } else { "监听中" }.to_owned();
+    }
+
+    fn open_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("文本", &["txt", "md"])
+            .pick_file()
+        else {
+            return;
+        };
+        match load_file(&path) {
+            Ok((text, enc, newline)) => {
+                self.settle_blocks();
+                self.doc = Document::new();
+                self.doc.committed = text;
+                self.file = Some(path.clone());
+                self.encoding = enc;
+                self.newline = newline;
+                self.dirty = false;
+                self.layout = LayoutCache::default();
+                self.drop_pending();
+                self.reset_undo();
+                self.error.clear();
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.len() > WARN_FILE_BYTES {
+                        self.error = "文档较大，编辑可能变慢".to_owned();
+                    }
+                }
+            }
+            Err(e) => self.error = format!("打开失败：{e}"),
+        }
+    }
+
+    fn save(&mut self, save_as: bool) -> bool {
+        let path = match (save_as, &self.file) {
+            (false, Some(p)) => p.clone(),
+            _ => match rfd::FileDialog::new()
+                .add_filter("文本", &["txt", "md"])
+                .save_file()
+            {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+
+        self.settle_blocks();
+        let text = if self.newline == "\r\n" {
+            self.doc.committed.replace('\n', "\r\n")
+        } else {
+            self.doc.committed.clone()
+        };
+        let bytes = match self.encoding {
+            Encoding::Utf8 => text.into_bytes(),
+            Encoding::Utf8Bom => {
+                let mut b = vec![0xEF, 0xBB, 0xBF];
+                b.extend(text.into_bytes());
+                b
+            }
+            Encoding::Gbk => {
+                let (b, _, _) = encoding_rs::GBK.encode(&text);
+                b.into_owned()
+            }
+        };
+
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                self.file = Some(path);
+                self.dirty = false;
+                true
+            }
+            Err(e) => {
+                self.error = format!("保存失败：{e}");
+                false
+            }
+        }
+    }
+
+    // ── 撤销 / 查找 ─────────────────────────────────────────
+
+    fn undo(&mut self) {
+        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        let text = self.doc.committed.clone();
+        let cursor = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(egui::text::CharIndex(0))));
+        let mut undoer = state.undoer();
+        if let Some((range, prev)) = undoer.undo(&(cursor, text)) {
+            self.doc.committed = prev.clone();
+            state.cursor.set_char_range(Some(range.clone()));
+            state.set_undoer(undoer);
+            state.store(&self.ctx, self.editor_id);
+            self.dirty = true;
+        }
+    }
+
+    fn redo(&mut self) {
+        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        let text = self.doc.committed.clone();
+        let cursor = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(egui::text::CharIndex(0))));
+        let mut undoer = state.undoer();
+        if let Some((range, next)) = undoer.redo(&(cursor, text)) {
+            self.doc.committed = next.clone();
+            state.cursor.set_char_range(Some(range.clone()));
+            state.set_undoer(undoer);
+            state.store(&self.ctx, self.editor_id);
+            self.dirty = true;
+        }
+    }
+
+    fn select_range(&mut self, start: usize, end: usize) {
+        let mut state = TextEditState::load(&self.ctx, self.editor_id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(egui::text::CharIndex(start)),
+            egui::text::CCursor::new(egui::text::CharIndex(end)),
+        )));
+        state.store(&self.ctx, self.editor_id);
+        self.ctx.memory_mut(|m| m.request_focus(self.editor_id));
+    }
+
+    fn find_next(&mut self, forward: bool) {
+        let needle: Vec<char> = self.find.query.chars().collect();
+        if needle.is_empty() {
+            return;
+        }
+        let hay: Vec<char> = self.doc.committed.chars().collect();
+        if hay.len() < needle.len() {
+            return;
+        }
+        let from = TextEditState::load(&self.ctx, self.editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.primary.index.0)
+            .unwrap_or(0);
+
+        let last = hay.len() - needle.len();
+        let found = if forward {
+            (from.min(last + 1)..=last).find(|&i| hay[i..i + needle.len()] == needle[..])
+        } else {
+            let start = from.saturating_sub(needle.len()).min(last);
+            (0..=start)
+                .rev()
+                .find(|&i| hay[i..i + needle.len()] == needle[..])
+        };
+
+        if let Some(i) = found {
+            self.select_range(i, i + needle.len());
+        } else {
+            self.status = "没有找到".to_owned();
+        }
+    }
+
+    fn replace_all(&mut self) {
+        let q = self.find.query.clone();
+        if q.is_empty() {
+            return;
+        }
+        let r = self.find.replacement.clone();
+        self.doc.committed = self.doc.committed.replace(&q, &r);
+        self.dirty = true;
+    }
+
+    // ── 界面 ────────────────────────────────────────────────
+
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("文件", |ui| {
+                if ui.button("新建    Ctrl+N").clicked() {
+                    self.new_doc();
+                    ui.close();
+                }
+                if ui.button("打开…   Ctrl+O").clicked() {
+                    self.open_dialog();
+                    ui.close();
+                }
+                if ui.button("保存    Ctrl+S").clicked() {
+                    self.save(false);
+                    ui.close();
+                }
+                if ui.button("另存为… Ctrl+Shift+S").clicked() {
+                    self.save(true);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("退出    Ctrl+Q").clicked() {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("编辑", |ui| {
+                if ui.button("撤销    Ctrl+Z").clicked() {
+                    self.undo();
+                    ui.close();
+                }
+                if ui.button("重做    Ctrl+Y").clicked() {
+                    self.redo();
+                    ui.close();
+                }
+                if ui.button("查找…   Ctrl+F").clicked() {
+                    self.find.open = true;
+                    self.find.replace = false;
+                    ui.close();
+                }
+                if ui.button("替换…   Ctrl+H").clicked() {
+                    self.find.open = true;
+                    self.find.replace = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("视图", |ui| {
+                if ui.button("放大    Ctrl+=").clicked() {
+                    self.font_size = (self.font_size + 1.0).min(40.0);
+                }
+                if ui.button("缩小    Ctrl+-").clicked() {
+                    self.font_size = (self.font_size - 1.0).max(10.0);
+                }
+                if ui.button("重置字号").clicked() {
+                    self.font_size = 17.0;
+                }
+                ui.separator();
+                ui.checkbox(&mut self.follow, "跟随末尾");
+                ui.checkbox(&mut self.highlight, "修订高亮");
+                let mut dark = ui.visuals().dark_mode;
+                if ui.checkbox(&mut dark, "深色主题").changed() {
+                    ui.ctx().set_visuals(if dark {
+                        egui::Visuals::dark()
+                    } else {
+                        egui::Visuals::light()
+                    });
+                    self.layout = LayoutCache::default();
+                }            });
+        });
+    }
+
+    fn voice_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let label = if self.muted {
+                "已静音 (F9)"
+            } else {
+                "监听中 (F9)"
+            };
+            if ui.button(label).clicked() {
+                self.toggle_mute();
+            }
+
+            egui::ComboBox::from_id_salt("mic")
+                .selected_text(self.device.clone().unwrap_or_else(|| "默认麦克风".to_owned()))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    let devices = self.devices.clone();
+                    for name in devices {
+                        let selected = self.device.as_deref() == Some(name.as_str());
+                        if ui.selectable_label(selected, &name).clicked() && !selected {
+                            self.device = Some(name);
+                            let was_muted = self.muted;
+                            self.stop_audio();
+                            if !was_muted {
+                                self.resume_audio();
+                            }
+                        }
+                    }
+                });
+
+            let mut seconds = self.settings.silence_commit_s;
+            let resp = ui.add(
+                egui::Slider::new(&mut seconds, SILENCE_MIN_S..=SILENCE_MAX_S)
+                    .suffix(" 秒")
+                    .text("停顿"),
+            );
+            if resp.changed() {
+                self.settings.silence_commit_s = seconds;
+                self.silence_ms
+                    .store((seconds * 1000.0) as u32, Ordering::Relaxed);
+            }
+            if resp.drag_stopped() {
+                config::save_settings(&self.settings_path, &self.settings);
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("新建").clicked() {
+                self.new_doc();
+            }
+            if ui.button("打开").clicked() {
+                self.open_dialog();
+            }
+            if ui.button("保存").clicked() {
+                self.save(false);
+            }
+            if ui.button("另存为").clicked() {
+                self.save(true);
+            }
+            ui.separator();
+            if ui.button("撤销").clicked() {
+                self.undo();
+            }
+            if ui.button("重做").clicked() {
+                self.redo();
+            }
+            ui.separator();
+            if ui.button("查找").clicked() {
+                self.find.open = true;
+                self.find.replace = false;
+            }
+            if ui.button("替换").clicked() {
+                self.find.open = true;
+                self.find.replace = true;
+            }
+            if ui.button("复制全文").clicked() {
+                ui.ctx().copy_text(self.doc.committed.clone());
+            }
+            ui.separator();
+            let name = self
+                .file
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未命名".to_owned());
+            let marker = if self.dirty { " ●" } else { "" };
+            ui.label(format!("{name}{marker}"));
+        });
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("查找");
+            ui.add(egui::TextEdit::singleline(&mut self.find.query).desired_width(150.0));
+            if ui.button("下一个").clicked() {
+                self.find_next(true);
+            }
+            if ui.button("上一个").clicked() {
+                self.find_next(false);
+            }
+            if self.find.replace {
+                ui.label("替换为");
+                ui.add(egui::TextEdit::singleline(&mut self.find.replacement).desired_width(150.0));
+                if ui.button("全部替换").clicked() {
+                    self.replace_all();
+                }
+            }
+            if ui.button("关闭").clicked() {
+                self.find.open = false;
+            }
+        });
+        ui.separator();
+    }
+
+    fn editor(&mut self, ui: &mut egui::Ui) {
+        let font_size = self.font_size;
+        let font_id = FontId::proportional(font_size);
+        let color = ui.visuals().text_color();
+        let wrap_width = ui.available_width();
+        let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font_id)).max(8.0);
+        let viewport_rows = (ui.available_height() / row_h).floor().max(1.0) as usize;
+        let cache = &mut self.layout;
+
+        let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap: f32| -> Arc<egui::Galley> {
+            let text = buffer.as_str();
+            let key = (fnv(text.as_bytes()), wrap.to_bits(), font_size.to_bits());
+            if cache.key == Some(key) {
+                if let Some(g) = &cache.galley {
+                    return g.clone();
+                }
+            }
+            let galley = ui
+                .ctx()
+                .fonts_mut(|f| f.layout(text.to_owned(), font_id.clone(), color, wrap));
+            cache.key = Some(key);
+            cache.galley = Some(galley.clone());
+            galley
+        };
+
+        let output = egui::TextEdit::multiline(&mut self.doc.committed)
+            .id(self.editor_id)
+            .frame(egui::Frame::NONE)
+            .desired_width(f32::INFINITY)
+            .desired_rows(self.rows.max(viewport_rows))
+            .font(FontId::proportional(font_size))
+            .layouter(&mut layouter)
+            .show(ui);
+
+        if output.response.response.changed() {
+            self.dirty = true;
+        }
+        self.rows = output.galley.rows.len().max(1);
+
+        let idx = output
+            .cursor_range
+            .map(|r| r.primary.index.0)
+            .or_else(|| output.state.cursor.char_range().map(|r| r.primary.index.0))
+            .unwrap_or(0);
+        self.cursor = line_col(&self.doc.committed, idx);
+
+        let now = ui.input(|i| i.time);
+        let jobs: Vec<LayoutJob> = self
+            .doc
+            .blocks
+            .iter()
+            .map(|b| block_job(b, &font_id, color, wrap_width, now, self.highlight))
+            .collect();
+        for job in jobs {
+            ui.add(egui::Label::new(job));
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "行 {} · 列 {} · {} 字 · {} 段",
+                self.cursor.0,
+                self.cursor.1,
+                self.doc.char_count(),
+                self.doc.paragraph_count()
+            ));
+            ui.separator();
+            let enc = match self.encoding {
+                Encoding::Utf8 => "UTF-8",
+                Encoding::Utf8Bom => "UTF-8 BOM",
+                Encoding::Gbk => "GBK",
+            };
+            let nl = if self.newline == "\r\n" { "CRLF" } else { "LF" };
+            ui.label(format!(
+                "{enc} · {nl} · {}",
+                if self.dirty { "未保存" } else { "已保存" }
+            ));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.error.is_empty() {
+                    ui.colored_label(Color32::from_rgb(200, 60, 60), &self.error);
+                }
+                if let Some(ms) = self.latency_llm {
+                    ui.label(format!("修订首字 {ms}ms"));
+                }
+                if let Some(ms) = self.latency_asr {
+                    ui.label(format!("识别首字 {ms}ms"));
+                }
+                ui.label(&self.status);
+            });
+        });
+    }
+
+    fn close_dialog(&mut self) {
+        if !self.close_confirm {
+            return;
+        }
+        let mut close = false;
+        let ctx = self.ctx.clone();
+        egui::Window::new("未保存的修改")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&ctx, |ui| {
+                ui.label("文档有未保存的修改。");
+                ui.horizontal(|ui| {
+                    if ui.button("保存并退出").clicked() {
+                        if self.save(false) {
+                            self.dirty = false;
+                            close = true;
+                        }
+                    }
+                    if ui.button("不保存退出").clicked() {
+                        self.dirty = false;
+                        close = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.close_confirm = false;
+                    }
+                });
+            });
+        if close {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn hotkeys(&mut self) {
+        let (f9, cmd, shift) = self.ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F9),
+                i.modifiers.command,
+                i.modifiers.shift,
+            )
+        });
+        if f9 {
+            self.toggle_mute();
+        }
+        if !cmd {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+        if pressed(egui::Key::N) {
+            self.new_doc();
+        }
+        if pressed(egui::Key::O) {
+            self.open_dialog();
+        }
+        if pressed(egui::Key::S) {
+            self.save(shift);
+        }
+        if pressed(egui::Key::F) {
+            self.find.open = true;
+            self.find.replace = false;
+        }
+        if pressed(egui::Key::H) {
+            self.find.open = true;
+            self.find.replace = true;
+        }
+        if pressed(egui::Key::Q) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if pressed(egui::Key::Equals) {
+            self.font_size = (self.font_size + 1.0).min(40.0);
+        }
+        if pressed(egui::Key::Minus) {
+            self.font_size = (self.font_size - 1.0).max(10.0);
+        }
+
+        let scroll = self.ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.5 {
+            self.font_size = (self.font_size + scroll.signum()).clamp(10.0, 40.0);
+        }
+    }
+}
+
+impl eframe::App for VoiceApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.close_confirm {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm = true;
+        }
+
+        self.drain_events();
+        self.hotkeys();
+
+        let now = ctx.input(|i| i.time);
+        if self.doc.tick(now) {
+            ctx.request_repaint();
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            self.menu(ui);
+        });
+        egui::Panel::top("voice").show(ui, |ui| {
+            self.voice_bar(ui);
+        });
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            self.toolbar(ui);
+        });
+        let status = egui::Panel::bottom("status").show(ui, |ui| {
+            self.status_bar(ui);
+        });
+
+        if std::env::var("VOICEPAD_DEBUG").is_ok() {
+            eprintln!(
+                "root {:?} status {:?} avail {:?}",
+                ui.max_rect(),
+                status.response.rect,
+                ui.available_rect_before_wrap()
+            );
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.find.open {
+                self.find_bar(ui);
+            }
+            let follow = self.follow;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(follow)
+                .show(ui, |ui| {
+                    self.editor(ui);
+                });
+        });
+
+        if ctx.input(|i| i.smooth_scroll_delta.y) > 0.5 {
+            self.follow = false;
+        }
+
+        self.close_dialog();
+    }
+}
+
+// ── 辅助 ────────────────────────────────────────────────
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        "C:/Windows/Fonts/Deng.ttf",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simsun.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, "cjk".to_owned());
+            }
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn line_col(text: &str, char_idx: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for (i, ch) in text.chars().enumerate() {
+        if i >= char_idx {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn load_file(path: &std::path::Path) -> std::io::Result<(String, Encoding, &'static str)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::other("文件超过 2 MB，编辑器会卡"));
+    }
+
+    let (text, enc) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+            Encoding::Utf8Bom,
+        )
+    } else if let Ok(s) = std::str::from_utf8(&bytes) {
+        (s.to_owned(), Encoding::Utf8)
+    } else {
+        let (cow, _, _) = encoding_rs::GBK.decode(&bytes);
+        (cow.into_owned(), Encoding::Gbk)
+    };
+
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Ok((text.replace("\r\n", "\n"), enc, newline))
+}
+
+fn block_job(
+    block: &Block,
+    font: &FontId,
+    color: Color32,
+    wrap: f32,
+    now: f64,
+    highlight: bool,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+
+    let chars: Vec<char> = block.display.chars().collect();
+    let mut segments: Vec<(String, Option<Color32>)> = Vec::new();
+    let mut current = String::new();
+    let mut current_bg: Option<Color32> = None;
+
+    for (i, ch) in chars.iter().enumerate() {
+        let bg = if highlight {
+            change_color(block, i, now)
+        } else {
+            None
+        };
+        if bg != current_bg {
+            if !current.is_empty() {
+                segments.push((std::mem::take(&mut current), current_bg));
+            }
+            current_bg = bg;
+        }
+        current.push(*ch);
+    }
+    if !current.is_empty() {
+        segments.push((current, current_bg));
+    }
+
+    for (text, bg) in segments {
+        job.append(
+            &text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                background: bg.unwrap_or(Color32::TRANSPARENT),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn change_color(block: &Block, idx: usize, now: f64) -> Option<Color32> {
+    let mut alpha = 0.0f32;
+    for c in &block.changes {
+        if idx >= c.start && idx < c.end {
+            let age = (now - c.at) as f32;
+            let a = (1.0 - age / CHANGE_FADE_S as f32).clamp(0.0, 1.0);
+            alpha = alpha.max(a);
+        }
+    }
+    if alpha <= 0.0 {
+        None
+    } else {
+        Some(Color32::from_rgba_unmultiplied(
+            255,
+            214,
+            102,
+            (alpha * 110.0) as u8,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

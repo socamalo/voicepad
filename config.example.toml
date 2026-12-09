@@ -1,0 +1,20 @@
+# voicepad 配置
+# 只填模型相关的三项。写错时程序启动会逐条告诉你哪个字段有问题。
+
+# 语音识别：把说的话转成文字
+[asr]
+# 只填到域名，不要带路径。程序自己拼 /v1/speech_to_text
+base_url = "https://api.minimax.cn"
+# MiniMax 控制台 → 账户管理 → 接口密钥。留空则读环境变量 MINIMAX_API_KEY
+api_key  = ""
+model    = "asr-1.0"
+
+# 大语言模型：把刚说的那段话修订成书面文字
+[llm]
+# OpenAI 兼容接口，填到 /v1 这一层。程序自己拼 /chat/completions
+base_url = "https://api.minimax.cn/v1"
+# 留空则读环境变量 MINIMAX_API_KEY
+api_key  = ""
+model    = "MiniMax-M3.1-Flash"
+# 风格或特殊指示，追加在内置 system prompt 之后。默认留空
+system_prompt_extra = ""

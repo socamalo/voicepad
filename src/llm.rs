@@ -1,0 +1,270 @@
+//! MiniMax 大语言模型修订（OpenAI 兼容 chat/completions，流式）。
+
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use futures_util::StreamExt;
+
+use crate::config::ResolvedEndpoint;
+use crate::defaults;
+use crate::prompt;
+use crate::sse::SseDecoder;
+
+pub struct LlmClient {
+    http: reqwest::Client,
+    url: String,
+    api_key: String,
+    model: String,
+    system: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviseOutcome {
+    /// 修订后的本段正文。
+    pub cur: String,
+    /// 上一段需要替换成的新内容；None 表示不动。
+    pub prev_change: Option<String>,
+    /// 输出被截断。
+    pub truncated: bool,
+}
+
+impl LlmClient {
+    pub fn new(cfg: &ResolvedEndpoint, extra: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            url: cfg.url.clone(),
+            api_key: cfg.api_key.clone(),
+            model: cfg.model.clone(),
+            system: prompt::system_prompt(extra),
+        }
+    }
+
+    /// 流式修订。`on_content` 收到的是「本段」块的实时内容。
+    pub async fn revise(
+        &self,
+        context: &str,
+        prev: &str,
+        cur: &str,
+        mut on_content: impl FnMut(&str) + Send,
+    ) -> Result<ReviseOutcome> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "stream": true,
+            "temperature": defaults::TEMPERATURE,
+            "reasoning_effort": defaults::REASONING_EFFORT,
+            "messages": [
+                { "role": "system", "content": self.system },
+                { "role": "user", "content": prompt::user_prompt(context, prev, cur) },
+            ],
+        });
+
+        let resp = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.api_key)
+            .header("Accept", "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    anyhow!("修订请求超时")
+                } else if e.is_connect() {
+                    anyhow!("连不上修订服务：{e}")
+                } else {
+                    anyhow!("修订请求失败：{e}")
+                }
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(api_err(status.as_u16(), &text));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut decoder = SseDecoder::new();
+        let mut raw = String::new();
+        let mut truncated = false;
+        let mut last_cur = String::new();
+
+        while let Some(item) = stream.next().await {
+            let bytes = item.map_err(|e| anyhow!("修订流中断：{e}"))?;
+            for event in decoder.feed(&bytes) {
+                if event.trim() == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&event) else {
+                    continue;
+                };
+                if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+                    if choice
+                        .get("finish_reason")
+                        .and_then(|f| f.as_str())
+                        .map(|r| r == "length")
+                        .unwrap_or(false)
+                    {
+                        truncated = true;
+                    }
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
+                            if !text.is_empty() {
+                                raw.push_str(text);
+                                let cur_now = partial_cur(&raw);
+                                if cur_now != last_cur {
+                                    last_cur = cur_now.clone();
+                                    on_content(&cur_now);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(finish(&raw, prev, cur, truncated))
+    }
+}
+
+/// 流式过程中从已经收到的原文里取出【本段】块的内容。
+fn partial_cur(raw: &str) -> String {
+    const OPEN: &str = "<本段>";
+    const CLOSE: &str = "</本段>";
+    if let Some(start) = raw.find(OPEN) {
+        let rest = &raw[start + OPEN.len()..];
+        let body = match rest.find(CLOSE) {
+            Some(end) => &rest[..end],
+            None => rest,
+        };
+        return body.trim().to_owned();
+    }
+    // 标签还没打完
+    if raw.len() <= 16 && raw.starts_with('<') {
+        return String::new();
+    }
+    // 模型没按格式输出：整段当本段
+    prompt::sanitize(raw)
+}
+
+fn finish(raw: &str, prev_snapshot: &str, raw_asr: &str, truncated: bool) -> ReviseOutcome {
+    if truncated {
+        return ReviseOutcome {
+            cur: raw_asr.to_owned(),
+            prev_change: None,
+            truncated: true,
+        };
+    }
+
+    let block_cur = prompt::extract_block(raw, "本段").map(|s| prompt::sanitize(&s));
+    let block_prev = prompt::extract_block(raw, "上一段").map(|s| prompt::sanitize(&s));
+
+    let cur = match block_cur {
+        Some(c) => c,
+        None => prompt::sanitize(raw),
+    };
+
+    let prev_change = match block_prev {
+        Some(p) if p.trim() != prev_snapshot.trim() && !p.trim().is_empty() => Some(p),
+        _ => None,
+    };
+
+    // 空本段：只有上一段确实被改动时才接受
+    if cur.trim().is_empty() {
+        return ReviseOutcome {
+            cur: String::new(),
+            prev_change,
+            truncated: false,
+        };
+    }
+
+    // 长度兜底
+    let raw_chars = raw_asr.chars().count().max(1);
+    let cur_chars = cur.chars().count();
+    let too_long = cur_chars as f32 > raw_chars as f32 * defaults::LLM_MAX_GROWTH;
+    let too_short = raw_chars >= defaults::LLM_MIN_SHRINK_RAW_CHARS
+        && cur_chars < raw_chars / defaults::LLM_MIN_SHRINK_DIV;
+    if too_long || too_short {
+        return ReviseOutcome {
+            cur: raw_asr.to_owned(),
+            prev_change: None,
+            truncated: true,
+        };
+    }
+
+    ReviseOutcome {
+        cur,
+        prev_change,
+        truncated: false,
+    }
+}
+
+fn api_err(status: u16, body: &str) -> anyhow::Error {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_owned())
+        })
+        .unwrap_or_else(|| body.chars().take(200).collect());
+    let hint = match status {
+        400 => "参数错误",
+        401 => "密钥无效，检查 llm.api_key",
+        402 => "账户余额不足",
+        429 => "触发限流，稍后重试",
+        500..=599 => "服务端错误",
+        _ => "请求失败",
+    };
+    anyhow!("{hint}（{status}）：{detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_extraction_handles_incomplete_tags() {
+        assert_eq!(partial_cur("<本"), "");
+        assert_eq!(partial_cur("<本段>\n你好"), "你好");
+        assert_eq!(partial_cur("<本段>\n你好。\n</本段>"), "你好。");
+        assert_eq!(partial_cur("你好。"), "你好。");
+    }
+
+    #[test]
+    fn correction_of_previous_paragraph() {
+        let out = finish(
+            "<本段>\n\n</本段>\n<上一段>\n中午吃饭就是八合里。\n</上一段>",
+            "中午吃饭就是把合理。",
+            "八是数字的八",
+            false,
+        );
+        assert_eq!(out.cur, "");
+        assert_eq!(out.prev_change.as_deref(), Some("中午吃饭就是八合里。"));
+    }
+
+    #[test]
+    fn rejects_runaway_output() {
+        let raw = "今天开会";
+        let out = finish(
+            "<本段>\n今天开会。这是一段非常长的扩写内容，远超原文长度。\n</本段>",
+            "",
+            raw,
+            false,
+        );
+        assert_eq!(out.cur, raw);
+    }
+
+    #[test]
+    fn accepts_heavy_cleanup() {
+        let raw = "中午吃饭就是把合理，八是数字的八，合是合作的何，里是公里的里";
+        let out = finish("<本段>\n中午吃饭就是八合里。\n</本段>", "", raw, false);
+        assert_eq!(out.cur, "中午吃饭就是八合里。");
+    }
+}

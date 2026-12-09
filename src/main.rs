@@ -1,0 +1,185 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod asr;
+mod audio;
+mod bench;
+mod config;
+mod defaults;
+mod editor;
+mod llm;
+mod pipeline;
+mod prompt;
+mod smoke;
+mod sse;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+enum Mode {
+    Gui,
+    CheckConfig,
+    Devices,
+    Bench,
+    Transcribe(PathBuf),
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path = config::default_path();
+    let mut mode = Mode::Gui;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    config_path = PathBuf::from(p);
+                }
+            }
+            "--check-config" => mode = Mode::CheckConfig,
+            "--devices" => mode = Mode::Devices,
+            "--bench" => mode = Mode::Bench,
+            "--transcribe-file" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    mode = Mode::Transcribe(PathBuf::from(p));
+                }
+            }
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => {
+                eprintln!("未知参数：{other}");
+                print_help();
+                return Ok(());
+            }
+        }
+        i += 1;
+    }
+
+    match mode {
+        Mode::CheckConfig => check_config(&config_path),
+        Mode::Devices => list_devices(),
+        Mode::Bench => bench::run(),
+        Mode::Transcribe(path) => {
+            let cfg = config::load(&config_path)?.resolve()?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(smoke::transcribe_file(cfg, &path))
+        }
+        Mode::Gui => {
+            let cfg = match config::load(&config_path).and_then(|c| c.resolve()) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    show_error(&config_path, &e);
+                    return Ok(());
+                }
+            };
+
+            let rt = tokio::runtime::Runtime::new()?;
+            let handle = rt.handle().clone();
+            let options = eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default()
+                    .with_inner_size([1000.0, 600.0])
+                    .with_min_inner_size([640.0, 420.0])
+                    .with_position([60.0, 40.0])
+                    .with_title("voicepad"),
+                ..Default::default()
+            };
+
+            let path = config_path.clone();
+            let result = eframe::run_native(
+                "voicepad",
+                options,
+                Box::new(move |cc| Ok(Box::new(app::VoiceApp::new(cc, cfg, path, handle)))),
+            );
+            result.map_err(|e| anyhow::anyhow!("界面启动失败：{e}"))?;
+            Ok(())
+        }
+    }
+}
+
+fn check_config(path: &Path) -> Result<()> {
+    let cfg = config::load(path)?;
+    let errors = cfg.validate();
+    if errors.is_empty() {
+        println!("配置正常：{}", path.display());
+        let resolved = cfg.resolve()?;
+        println!("  asr  {}", resolved.asr.url);
+        println!("  llm  {}", resolved.llm.url);
+        for ep in [&resolved.asr, &resolved.llm] {
+            let len = ep.api_key.chars().count();
+            println!(
+                "  key  {}…（{} 位）",
+                ep.api_key.chars().take(4).collect::<String>(),
+                len
+            );
+        }
+        Ok(())
+    } else {
+        for e in &errors {
+            println!("- {e}");
+        }
+        anyhow::bail!("{} 项配置有问题", errors.len())
+    }
+}
+
+fn list_devices() -> Result<()> {
+    let devices = audio::capture::list_devices();
+    println!("输入设备（{} 个）：", devices.len());
+    for d in &devices {
+        println!("  - {d}");
+    }
+    println!("默认输入设备：{:?}", audio::capture::default_device_name());
+
+    let (asr_tx, _asr_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+    let sink = audio::capture::Sink {
+        asr_tx,
+        ui_tx,
+        ctx: egui::Context::default(),
+    };
+    let silence = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1200));
+
+    match audio::capture::start(None, silence, sink) {
+        Ok(session) => {
+            println!("麦克风启动成功，持续 800ms 后关闭。");
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            session.stop();
+            println!("已关闭。");
+        }
+        Err(e) => println!("麦克风启动失败：{e:#}"),
+    }
+    Ok(())
+}
+
+fn show_error(path: &Path, err: &anyhow::Error) {    eprintln!("{err:#}");
+    let _ = rfd::MessageDialog::new()
+        .set_title("voicepad 配置有问题")
+        .set_description(format!("配置文件：{}\n\n{err:#}", path.display()))
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
+
+fn print_help() {
+    println!(
+        "voicepad — 语音输入编辑器\n\n\
+         用法：\n\
+           voicepad                          打开界面\n\
+           voicepad --check-config           检查配置文件\n\
+           voicepad --devices                列出麦克风并试开一次\n\
+           voicepad --transcribe-file <wav>  无界面跑一遍识别 + 修订\n\
+           voicepad --bench                  性能基准\n\
+           voicepad --config <path>          指定配置文件\n"
+    );
+}
