@@ -140,7 +140,7 @@ fn partial_cur(raw: &str) -> String {
         let rest = &raw[start + OPEN.len()..];
         let body = match rest.find(CLOSE) {
             Some(end) => &rest[..end],
-            None => rest,
+            None => trim_partial_tag(rest, CLOSE),
         };
         return body.trim().to_owned();
     }
@@ -150,6 +150,17 @@ fn partial_cur(raw: &str) -> String {
     }
     // 模型没按格式输出：整段当本段
     prompt::sanitize(raw)
+}
+
+/// 流式输出可能停在 `<` / `</本` 这种半个标签上，先截掉，避免闪出来。
+fn trim_partial_tag<'a>(body: &'a str, close: &str) -> &'a str {
+    if let Some(pos) = body.rfind('<') {
+        let tail = &body[pos..];
+        if close.starts_with(tail) {
+            return &body[..pos];
+        }
+    }
+    body
 }
 
 fn finish(raw: &str, prev_snapshot: &str, raw_asr: &str, truncated: bool) -> ReviseOutcome {
@@ -234,6 +245,8 @@ mod tests {
         assert_eq!(partial_cur("<本"), "");
         assert_eq!(partial_cur("<本段>\n你好"), "你好");
         assert_eq!(partial_cur("<本段>\n你好。\n</本段>"), "你好。");
+        assert_eq!(partial_cur("<本段>\n你好。\n</本"), "你好。");
+        assert_eq!(partial_cur("<本段>\n你好。\n<"), "你好。");
         assert_eq!(partial_cur("你好。"), "你好。");
     }
 
