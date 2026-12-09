@@ -301,9 +301,13 @@ fn fill_from_dir(dir: &str, cfg: &mut SherpaConfig) {
     if cfg.joiner.trim().is_empty() {
         cfg.joiner = pick("joiner").unwrap_or_default();
     }
-    // CTC 模型就一个文件，叫 model.int8.onnx。
+    // CTC 模型就一个文件，名字有两种：
+    //   model.int8.onnx（2025-06-30 那批）
+    //   ctc-epoch-*.int8.onnx（multi-zh-hans / ctc-small 那批）
     if cfg.ctc_model.trim().is_empty() {
-        cfg.ctc_model = pick("model").unwrap_or_default();
+        cfg.ctc_model = pick("model")
+            .or_else(|| pick("ctc"))
+            .unwrap_or_default();
     }
     if cfg.tokens.trim().is_empty() {
         if let Some(tokens) = files.iter().find(|f| f.eq_ignore_ascii_case("tokens.txt")) {
