@@ -92,6 +92,26 @@ num_threads = 2
 单帧 10 ms 音频的最长处理时间，超过 10 ms 就会积压。
 用 `voicepad --bench-asr <wav>` 在自己机器上复测。
 
+### 纯中文模型认不出英文
+
+中文长音频（4 分半的演讲）上，四个模型的准确度基本一致，彼此字级差异只有 2.5–4.3%。
+
+但遇到英文就不一样了：
+
+| 音频 | `small-ctc`（纯中文） | `paraformer`（中英双语） |
+|---|---|---|
+| 全英文 | `<unk> <unk> <unk>…` | `hello this is a test of the open ai a p i…` |
+| 中文后接英文 | `…全球金融动荡的表现<unk> <unk>…` | `…全球金融动荡的表现 hello this is a test of…` |
+
+纯中文模型用的是字节级 BPE（Byte-level Byte Pair Encoding，把词拆成字节再合并，
+词表小但覆盖任意字符），遇到不在词表里的英文就吐 `<unk>`。
+只要会中英混说，就得用双语模型。
+
+所以默认给的是 `paraformer`：首字 38 ms 已经够快，中英混说不会坏。
+纯中文场景（一直只说中文）追求极致速度，可以换成 `ctc` +
+`streaming-zipformer-small-ctc-zh-int8-2025-04-01`，首字 24 ms、实时率 0.030。
+
+
 
 ## 保存
 
