@@ -3,11 +3,23 @@
 
 # 语音识别：把说的话转成文字
 [asr]
+# minimax = 云端接口；sherpa = 本机 sherpa-onnx 模型（需要在下面加 [sherpa] 段）
+backend  = "minimax"
 # 只填到域名，不要带路径。程序自己拼 /v1/speech_to_text
 base_url = "https://api.minimax.cn"
 # MiniMax 控制台 → 账户管理 → 接口密钥。留空则读环境变量 MINIMAX_API_KEY
 api_key  = ""
 model    = "asr-1.0"
+
+# 本机流式识别：把上面改成 backend = "sherpa" 并取消下面几行的注释。
+# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载
+# （流式 Paraformer 中英双语，或流式 Zipformer bilingual zh-en）。
+# [sherpa]
+# model       = "paraformer"        # paraformer 或 zipformer
+# encoder     = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/encoder.int8.onnx"
+# decoder     = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/decoder.int8.onnx"
+# tokens      = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/tokens.txt"
+# num_threads = 2
 
 # 大语言模型：把刚说的那段话修订成书面文字
 [llm]

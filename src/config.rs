@@ -11,15 +11,47 @@ const KEY_ENV: &str = "MINIMAX_API_KEY";
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub asr: AsrSection,
+    #[serde(default)]
+    pub sherpa: Option<SherpaSection>,
     pub llm: LlmSection,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AsrSection {
+    /// `minimax` 用云端接口，`sherpa` 用本机 sherpa-onnx 模型。
+    #[serde(default = "default_backend")]
+    pub backend: String,
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
     pub model: String,
+}
+
+fn default_backend() -> String {
+    "minimax".to_owned()
+}
+
+fn default_threads() -> i32 {
+    2
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SherpaSection {
+    /// `paraformer` 或 `zipformer`。
+    #[serde(default = "default_sherpa_model")]
+    pub model: String,
+    #[serde(default)]
+    pub encoder: String,
+    #[serde(default)]
+    pub decoder: String,
+    #[serde(default)]
+    pub tokens: String,
+    #[serde(default = "default_threads")]
+    pub num_threads: i32,
+}
+
+fn default_sherpa_model() -> String {
+    "paraformer".to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,8 +68,25 @@ pub struct LlmSection {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub asr: ResolvedEndpoint,
+    pub backend: Backend,
+    pub sherpa: Option<SherpaConfig>,
     pub llm: ResolvedEndpoint,
     pub system_prompt_extra: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Backend {
+    Minimax,
+    Sherpa,
+}
+
+#[derive(Debug, Clone)]
+pub struct SherpaConfig {
+    pub model: String,
+    pub encoder: String,
+    pub decoder: String,
+    pub tokens: String,
+    pub num_threads: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -74,23 +123,57 @@ impl Config {
     /// 返回所有问题；空表示通过。
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        let backend = self.asr.backend.trim().to_ascii_lowercase();
 
-        if !is_http_url(&self.asr.base_url) {
-            errs.push("asr.base_url 必须以 http:// 或 https:// 开头".to_owned());
+        match backend.as_str() {
+            "sherpa" | "local" => match &self.sherpa {
+                None => errs.push(
+                    "asr.backend = \"sherpa\" 时需要在配置里加一个 [sherpa] 段，填模型路径".to_owned(),
+                ),
+                Some(s) => {
+                    let model = s.model.trim().to_ascii_lowercase();
+                    if model != "paraformer" && model != "zipformer" {
+                        errs.push("sherpa.model 只能是 paraformer 或 zipformer".to_owned());
+                    }
+                    for (name, path) in [
+                        ("encoder", &s.encoder),
+                        ("decoder", &s.decoder),
+                        ("tokens", &s.tokens),
+                    ] {
+                        if path.trim().is_empty() {
+                            errs.push(format!("sherpa.{name} 不能为空"));
+                        } else if !Path::new(path).exists() {
+                            errs.push(format!("sherpa.{name} 指向的文件不存在：{path}"));
+                        }
+                    }
+                    if s.num_threads < 1 || s.num_threads > 8 {
+                        errs.push("sherpa.num_threads 取 1–8".to_owned());
+                    }
+                }
+            },
+            "" | "minimax" => {
+                if !is_http_url(&self.asr.base_url) {
+                    errs.push("asr.base_url 必须以 http:// 或 https:// 开头".to_owned());
+                }
+                if self.asr.model.trim().is_empty() {
+                    errs.push("asr.model 不能为空".to_owned());
+                }
+                if resolve_key(&self.asr.api_key).is_none() {
+                    errs.push(format!(
+                        "asr.api_key 为空：请在配置里填写，或设置环境变量 {KEY_ENV}"
+                    ));
+                }
+            }
+            other => errs.push(format!(
+                "asr.backend 只能是 minimax 或 sherpa，当前是 {other}"
+            )),
         }
+
         if !is_http_url(&self.llm.base_url) {
             errs.push("llm.base_url 必须以 http:// 或 https:// 开头".to_owned());
         }
-        if self.asr.model.trim().is_empty() {
-            errs.push("asr.model 不能为空".to_owned());
-        }
         if self.llm.model.trim().is_empty() {
             errs.push("llm.model 不能为空".to_owned());
-        }
-        if resolve_key(&self.asr.api_key).is_none() {
-            errs.push(format!(
-                "asr.api_key 为空：请在配置里填写，或设置环境变量 {KEY_ENV}"
-            ));
         }
         if resolve_key(&self.llm.api_key).is_none() {
             errs.push(format!(
@@ -105,12 +188,28 @@ impl Config {
         if !errs.is_empty() {
             anyhow::bail!("{}", errs.join("\n"));
         }
+
+        let backend = match self.asr.backend.trim().to_ascii_lowercase().as_str() {
+            "sherpa" | "local" => Backend::Sherpa,
+            _ => Backend::Minimax,
+        };
+
+        let sherpa = self.sherpa.as_ref().map(|s| SherpaConfig {
+            model: s.model.trim().to_ascii_lowercase(),
+            encoder: s.encoder.trim().to_owned(),
+            decoder: s.decoder.trim().to_owned(),
+            tokens: s.tokens.trim().to_owned(),
+            num_threads: s.num_threads,
+        });
+
         Ok(Resolved {
             asr: ResolvedEndpoint {
                 url: join_url(&self.asr.base_url, "/v1/speech_to_text", &["/v1"]),
                 api_key: resolve_key(&self.asr.api_key).unwrap_or_default(),
                 model: self.asr.model.trim().to_owned(),
             },
+            backend,
+            sherpa,
             llm: ResolvedEndpoint {
                 url: join_url(&self.llm.base_url, "/chat/completions", &[]),
                 api_key: resolve_key(&self.llm.api_key).unwrap_or_default(),
@@ -200,10 +299,12 @@ mod tests {
     fn rejects_bad_urls() {
         let cfg = Config {
             asr: AsrSection {
+                backend: "minimax".into(),
                 base_url: "api.minimax.cn".into(),
                 api_key: "x".into(),
                 model: "asr-1.0".into(),
             },
+            sherpa: None,
             llm: LlmSection {
                 base_url: "https://api.minimax.cn/v1".into(),
                 api_key: "x".into(),
@@ -212,5 +313,33 @@ mod tests {
             },
         };
         assert_eq!(cfg.validate().len(), 1);
+    }
+
+    #[test]
+    fn sherpa_backend_requires_model_files() {
+        let cfg = Config {
+            asr: AsrSection {
+                backend: "sherpa".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+            },
+            sherpa: Some(SherpaSection {
+                model: "paraformer".into(),
+                encoder: "C:/nope/encoder.onnx".into(),
+                decoder: "C:/nope/decoder.onnx".into(),
+                tokens: "C:/nope/tokens.txt".into(),
+                num_threads: 2,
+            }),
+            llm: LlmSection {
+                base_url: "https://api.minimax.cn/v1".into(),
+                api_key: "x".into(),
+                model: "MiniMax-M3.1-Flash".into(),
+                system_prompt_extra: String::new(),
+            },
+        };
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("encoder")), "{errs:?}");
+        assert!(!errs.iter().any(|e| e.contains("asr.api_key")), "{errs:?}");
     }
 }
