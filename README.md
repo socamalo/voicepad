@@ -70,7 +70,7 @@ num_threads = 2
 |---|---|---|
 | `ctc` | `model*.onnx` + `tokens.txt` | 流式 Zipformer2 CTC，纯中文，最快 |
 | `zipformer` | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | 流式 Zipformer，纯中文 |
-| `paraformer` | `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | 流式 Paraformer，中英双语 |
+| `paraformer` | `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | 流式 Paraformer，可选中英双语或粤语+英语+方言 |
 
 有 int8 版本时优先用 int8。`voicepad --check-config` 会打印实际解析到的文件路径。
 
@@ -87,6 +87,7 @@ num_threads = 2
 | `streaming-zipformer-ctc-zh-int8-2025-06-30` | 76 ms | 0.107 | 0.15 ms | 37 ms |
 | `streaming-zipformer-zh-int8-2025-06-30` | 82 ms | 0.127 | — | 38 ms |
 | `streaming-paraformer-bilingual-zh-en` | 46 ms | 0.077 | 0.03 ms | 52 ms |
+| `streaming-paraformer-trilingual-zh-cantonese-en` | 44 ms | 0.074 | 0.02 ms | 51 ms |
 
 「实时率」是总耗时除以音频时长，0.1 表示 10 秒音频 1 秒算完。
 「每帧」是处理 10ms 音频的耗时：中位数都在 0.1 ms 以内，偶尔的几十毫秒是分块解码，
@@ -108,8 +109,19 @@ num_threads = 2
 词表小但覆盖任意字符），遇到不在词表里的英文就吐 `<unk>`。
 只要会中英混说，就得用双语模型。
 
-所以默认给的是 `paraformer`：首字 46 ms 已经够快，中英混说不会坏。
-纯中文场景（一直只说中文）追求极致速度，可以换成 `ctc` +
+### 粤语只有 trilingual 模型认得出
+
+| 音频 | `bilingual zh-en` | `trilingual zh-cantonese-en` |
+|---|---|---|
+| 粤语 | `姚某引知高旺在屋到海底回` | `有无人知道湾仔活道系点去` |
+| 粤语 | `王海旺大兴搞农汤林海都当下楼啊` | `我喺黄大仙九龙塘联合道荡失楼` |
+
+`trilingual` 还能认四川话、天津话、河南话这些方言，代价只比双语版慢一点点
+（首字 44 ms、实时率 0.074，对比双语的 46 ms、0.077）。
+
+所以默认给的是 `paraformer` + `trilingual` 模型：中文、粤语、英语、方言都认得，
+首字 44 ms 已经够快。
+纯中文场景（只说普通话、且要极致速度），可以换成 `ctc` +
 `streaming-zipformer-small-ctc-zh-int8-2025-04-01`，首字 21 ms、实时率 0.030。
 
 
