@@ -22,11 +22,14 @@ pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<Measure> {
     let total_start = Instant::now();
     let mut first_char_ms: Option<u128> = None;
     let mut frame_us: Vec<u128> = Vec::new();
+    let mut result_us: u128 = 0;
 
     for frame in samples.chunks(FRAME_LEN) {
         let frame_start = Instant::now();
         asr.accept(frame);
+        let result_start = Instant::now();
         let partial = asr.partial();
+        result_us += result_start.elapsed().as_micros();
         frame_us.push(frame_start.elapsed().as_micros());
         if first_char_ms.is_none() && !partial.trim().is_empty() {
             first_char_ms = Some(total_start.elapsed().as_millis());
@@ -39,6 +42,7 @@ pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<Measure> {
         first_char_ms: first_char_ms.unwrap_or(u128::MAX),
         total_ms,
         frame_us,
+        result_us,
         text,
     })
 }
@@ -47,6 +51,8 @@ pub struct Measure {
     pub first_char_ms: u128,
     pub total_ms: u128,
     pub frame_us: Vec<u128>,
+    /// 取整段假设（get_result）累计耗时。
+    pub result_us: u128,
     pub text: String,
 }
 
@@ -112,6 +118,11 @@ pub fn run(cfg: &SherpaConfig, path: &Path) -> Result<()> {
         "超预算帧    {} / {} 帧（每帧 10ms）",
         m.over_budget_frames(),
         m.frame_us.len()
+    );
+    println!(
+        "取结果耗时  {} ms（占 {}%，每帧都要取一次整段假设）",
+        m.result_us / 1000,
+        (m.result_us as f64 / (m.total_ms as f64 * 1000.0) * 100.0).round()
     );
     println!("识别结果    {}", m.text);
     Ok(())
