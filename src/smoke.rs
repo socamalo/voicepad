@@ -12,6 +12,7 @@ use crate::config::Resolved;
 use crate::defaults::*;
 use crate::editor::Document;
 use crate::llm::LlmClient;
+use crate::local_asr::LocalAsr;
 
 pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
     let (samples, rate) = read_wav(path)?;
@@ -126,6 +127,55 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
     }
 
     println!("\n\n──── 全文 ────\n{}", doc.text);
+    Ok(())
+}
+
+pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
+    let sherpa = cfg
+        .sherpa
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("配置里缺少 [sherpa] 段"))?;
+    let (samples, rate) = read_wav(path)?;
+    let samples = if rate != SAMPLE_RATE {
+        Resampler::new(rate, SAMPLE_RATE).process(&samples)
+    } else {
+        samples
+    };
+
+    let mut asr = LocalAsr::new(sherpa)?;
+    println!(
+        "本机识别 {} 秒音频（{}）…",
+        samples.len() as f32 / SAMPLE_RATE as f32,
+        sherpa.model
+    );
+
+    let t0 = std::time::Instant::now();
+    let mut last = String::new();
+    for frame in samples.chunks(FRAME_LEN) {
+        asr.accept(frame);
+        let partial = asr.partial();
+        if partial != last {
+            last = partial.clone();
+            print!("\r{partial}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+    }
+    let text = asr.finish();
+    println!("\n识别完成（{}ms）：{text}", t0.elapsed().as_millis());
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+
+    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra);
+    let out = llm
+        .revise("", "", &text, |cur| {
+            print!("\r修订：{cur}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        })
+        .await?;
+    println!("\n修订：{}", out.cur);
     Ok(())
 }
 

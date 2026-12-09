@@ -45,6 +45,32 @@ target\release\voicepad.exe
 | `--transcribe-file <wav>` | 无界面跑一遍识别 + 修订，用来验证密钥与网络 |
 | `--bench` | 排版性能基准 |
 
+## 本机识别（sherpa-onnx）
+
+默认走云端 MiniMax。想彻底离线、而且首字更快，可以换成本机 sherpa-onnx 流式识别：
+
+1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型，推荐
+   `sherpa-onnx-streaming-paraformer-bilingual-zh-en`（中英双语，真流式，边说边出字）。
+2. 在 `config.toml` 里改：
+
+```toml
+[asr]
+backend = "sherpa"
+# 其余字段用不到，可以留着
+
+[sherpa]
+model       = "paraformer"        # zipformer 需要另外补 joiner
+dir         = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en"
+num_threads = 2
+```
+
+只填 `dir` 就够了，程序会在目录里找 `encoder*.onnx`、`decoder*.onnx`、`tokens.txt`
+（zipformer 还找 `joiner*.onnx`），优先用 int8 版本。
+`voicepad --check-config` 会打印实际解析到的文件路径。
+
+本机识别走的是 sherpa-onnx 的 C API（DLL 由构建脚本自动放到 exe 旁边），
+不需要联网，也不消耗云端额度。
+
 ## 保存
 
 - 有未保存内容时每 3 秒自动落盘一次，每次语音定稿、按静音时也会立刻保存。

@@ -12,6 +12,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use super::resample::Resampler;
 use super::vad::{AudioEvent, Segmenter};
 use crate::defaults::{FRAME_LEN, SAMPLE_RATE};
+use crate::local_asr::LocalAsr;
 use crate::pipeline::{AsrJob, UiEvent};
 
 pub fn list_devices() -> Vec<String> {
@@ -77,6 +78,7 @@ pub fn start(
     device_name: Option<&str>,
     silence_ms: Arc<AtomicU32>,
     sink: Sink,
+    local: Option<crate::config::SherpaConfig>,
 ) -> Result<AudioSession> {
     let host = cpal::default_host();
     let device = match device_name {
@@ -165,7 +167,7 @@ pub fn start(
 
     let worker_sink = sink.clone();
     let worker =
-        thread::spawn(move || worker_loop(raw_rx, in_rate, silence_ms, worker_sink));
+        thread::spawn(move || worker_loop(raw_rx, in_rate, silence_ms, worker_sink, local));
 
     Ok(AudioSession {
         stream: Some(stream),
@@ -187,9 +189,22 @@ fn worker_loop(
     in_rate: u32,
     silence_ms: Arc<AtomicU32>,
     sink: Sink,
+    local_cfg: Option<crate::config::SherpaConfig>,
 ) {
     let mut resampler = Resampler::new(in_rate, SAMPLE_RATE);
     let mut segmenter = Segmenter::new(silence_ms.load(Ordering::Relaxed) as f32 / 1000.0);
+    let mut local = match local_cfg {
+        Some(cfg) => match LocalAsr::new(&cfg) {
+            Ok(asr) => Some(asr),
+            Err(e) => {
+                sink.error(format!("本地识别启动失败：{e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
+    let mut current_seg: Option<u64> = None;
+    let mut last_partial = String::new();
     let mut last_ms = u32::MAX;
     let mut acc: Vec<f32> = Vec::with_capacity(FRAME_LEN * 8);
     let mut events: Vec<AudioEvent> = Vec::new();
@@ -207,13 +222,63 @@ fn worker_loop(
             let frame: Vec<f32> = acc.drain(..FRAME_LEN).collect();
             events.clear();
             segmenter.push_frame(&frame, &mut events);
-            dispatch(&mut events, &sink);
+
+            if let Some(asr) = local.as_mut() {
+                for ev in events.drain(..) {
+                    match ev {
+                        AudioEvent::Started { seg } => {
+                            asr.reset();
+                            current_seg = Some(seg);
+                            last_partial.clear();
+                            let _ = sink.ui_tx.send(UiEvent::Started { seg });
+                        }
+                        AudioEvent::Chunk { .. } => {}
+                        AudioEvent::SegmentEnd { seg, .. } => {
+                            let raw = asr.finish();
+                            let _ = sink.ui_tx.send(UiEvent::SegmentFinal { seg, raw });
+                            current_seg = None;
+                            last_partial.clear();
+                        }
+                    }
+                }
+
+                if let Some(seg) = current_seg {
+                    asr.accept(&frame);
+                    let partial = asr.partial();
+                    if partial != last_partial {
+                        last_partial = partial.clone();
+                        if !partial.is_empty() {
+                            let _ = sink.ui_tx.send(UiEvent::AsrReplace { seg, text: partial });
+                        }
+                        sink.notify();
+                    }
+                }
+            } else {
+                dispatch(&mut events, &sink);
+            }
         }
     }
 
     events.clear();
     segmenter.flush(&mut events);
-    dispatch(&mut events, &sink);
+    if let Some(asr) = local.as_mut() {
+        for ev in events.drain(..) {
+            match ev {
+                AudioEvent::Started { seg } => {
+                    let _ = sink.ui_tx.send(UiEvent::Started { seg });
+                }
+                AudioEvent::Chunk { .. } => {}
+                AudioEvent::SegmentEnd { seg, .. } => {
+                    let raw = asr.finish();
+                    let _ = sink.ui_tx.send(UiEvent::SegmentFinal { seg, raw });
+                }
+            }
+        }
+        asr.reset();
+        sink.notify();
+    } else {
+        dispatch(&mut events, &sink);
+    }
 }
 
 fn dispatch(events: &mut Vec<AudioEvent>, sink: &Sink) {

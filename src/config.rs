@@ -40,10 +40,16 @@ pub struct SherpaSection {
     /// `paraformer` 或 `zipformer`。
     #[serde(default = "default_sherpa_model")]
     pub model: String,
+    /// 模型目录；填了它就不必逐个写下面四个路径，程序自己找。
+    #[serde(default)]
+    pub dir: String,
     #[serde(default)]
     pub encoder: String,
     #[serde(default)]
     pub decoder: String,
+    /// 只有 zipformer 需要 joiner。
+    #[serde(default)]
+    pub joiner: String,
     #[serde(default)]
     pub tokens: String,
     #[serde(default = "default_threads")]
@@ -85,6 +91,7 @@ pub struct SherpaConfig {
     pub model: String,
     pub encoder: String,
     pub decoder: String,
+    pub joiner: String,
     pub tokens: String,
     pub num_threads: i32,
 }
@@ -120,19 +127,37 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 impl Config {
+    /// 把 [sherpa] 段整理成最终模型路径：给了 dir 就从目录里找文件。
+    fn effective_sherpa(&self) -> Option<SherpaConfig> {
+        let s = self.sherpa.as_ref()?;
+        let mut cfg = SherpaConfig {
+            model: s.model.trim().to_ascii_lowercase(),
+            encoder: s.encoder.trim().to_owned(),
+            decoder: s.decoder.trim().to_owned(),
+            joiner: s.joiner.trim().to_owned(),
+            tokens: s.tokens.trim().to_owned(),
+            num_threads: s.num_threads,
+        };
+        let dir = s.dir.trim();
+        if !dir.is_empty() {
+            fill_from_dir(dir, &mut cfg);
+        }
+        Some(cfg)
+    }
+
     /// 返回所有问题；空表示通过。
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
         let backend = self.asr.backend.trim().to_ascii_lowercase();
 
         match backend.as_str() {
-            "sherpa" | "local" => match &self.sherpa {
+            "sherpa" | "local" => match self.effective_sherpa() {
                 None => errs.push(
-                    "asr.backend = \"sherpa\" 时需要在配置里加一个 [sherpa] 段，填模型路径".to_owned(),
+                    "asr.backend = \"sherpa\" 时需要在配置里加一个 [sherpa] 段，填模型路径或目录"
+                        .to_owned(),
                 ),
                 Some(s) => {
-                    let model = s.model.trim().to_ascii_lowercase();
-                    if model != "paraformer" && model != "zipformer" {
+                    if s.model != "paraformer" && s.model != "zipformer" {
                         errs.push("sherpa.model 只能是 paraformer 或 zipformer".to_owned());
                     }
                     for (name, path) in [
@@ -141,9 +166,17 @@ impl Config {
                         ("tokens", &s.tokens),
                     ] {
                         if path.trim().is_empty() {
-                            errs.push(format!("sherpa.{name} 不能为空"));
+                            errs.push(format!("sherpa.{name} 没有找到（检查 sherpa.dir）"));
                         } else if !Path::new(path).exists() {
                             errs.push(format!("sherpa.{name} 指向的文件不存在：{path}"));
+                        }
+                    }
+                    if s.model == "zipformer" && !s.joiner.trim().is_empty() {
+                        if !Path::new(&s.joiner).exists() {
+                            errs.push(format!(
+                                "sherpa.joiner 指向的文件不存在：{}",
+                                s.joiner
+                            ));
                         }
                     }
                     if s.num_threads < 1 || s.num_threads > 8 {
@@ -194,13 +227,7 @@ impl Config {
             _ => Backend::Minimax,
         };
 
-        let sherpa = self.sherpa.as_ref().map(|s| SherpaConfig {
-            model: s.model.trim().to_ascii_lowercase(),
-            encoder: s.encoder.trim().to_owned(),
-            decoder: s.decoder.trim().to_owned(),
-            tokens: s.tokens.trim().to_owned(),
-            num_threads: s.num_threads,
-        });
+        let sherpa = self.effective_sherpa();
 
         Ok(Resolved {
             asr: ResolvedEndpoint {
@@ -220,8 +247,50 @@ impl Config {
     }
 }
 
-fn is_http_url(s: &str) -> bool {
-    let s = s.trim();
+/// 从模型目录里按文件名找 encoder / decoder / joiner / tokens。
+fn fill_from_dir(dir: &str, cfg: &mut SherpaConfig) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+
+    let base = dir.trim_end_matches(['/', '\\']);
+    let pick = |prefix: &str| -> Option<String> {
+        let mut candidates: Vec<&String> = files
+            .iter()
+            .filter(|f| {
+                let lower = f.to_lowercase();
+                lower.starts_with(prefix) && lower.ends_with(".onnx")
+            })
+            .collect();
+        candidates.sort_by_key(|f| {
+            let lower = f.to_lowercase();
+            (!lower.contains("int8"), f.len())
+        });
+        candidates.first().map(|f| format!("{base}/{f}"))
+    };
+
+    if cfg.encoder.trim().is_empty() {
+        cfg.encoder = pick("encoder").unwrap_or_default();
+    }
+    if cfg.decoder.trim().is_empty() {
+        cfg.decoder = pick("decoder").unwrap_or_default();
+    }
+    if cfg.joiner.trim().is_empty() {
+        cfg.joiner = pick("joiner").unwrap_or_default();
+    }
+    if cfg.tokens.trim().is_empty() {
+        if let Some(tokens) = files.iter().find(|f| f.eq_ignore_ascii_case("tokens.txt")) {
+            cfg.tokens = format!("{base}/{tokens}");
+        }
+    }
+}
+
+fn is_http_url(s: &str) -> bool {    let s = s.trim();
     s.starts_with("http://") || s.starts_with("https://")
 }
 
@@ -326,8 +395,10 @@ mod tests {
             },
             sherpa: Some(SherpaSection {
                 model: "paraformer".into(),
+                dir: String::new(),
                 encoder: "C:/nope/encoder.onnx".into(),
                 decoder: "C:/nope/decoder.onnx".into(),
+                joiner: String::new(),
                 tokens: "C:/nope/tokens.txt".into(),
                 num_threads: 2,
             }),

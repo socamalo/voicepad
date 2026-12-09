@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "voicepad"
 version = "0.1.0"
 edition = "2024"
@@ -19,7 +19,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "1.2.3"
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
-sherpa-onnx = "2.0.3"
+sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
 
 [profile.release]
 opt-level = 2
+

@@ -8,6 +8,7 @@ mod config;
 mod defaults;
 mod editor;
 mod llm;
+mod local_asr;
 mod pipeline;
 mod prompt;
 mod smoke;
@@ -75,7 +76,11 @@ fn run() -> Result<()> {
         Mode::Transcribe(path) => {
             let cfg = config::load(&config_path)?.resolve()?;
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(smoke::transcribe_file(cfg, &path))
+            if cfg.backend == config::Backend::Sherpa {
+                rt.block_on(smoke::transcribe_file_local(cfg, &path))
+            } else {
+                rt.block_on(smoke::transcribe_file(cfg, &path))
+            }
         }
         Mode::Gui => {
             let cfg = match config::load(&config_path).and_then(|c| c.resolve()) {
@@ -115,16 +120,37 @@ fn check_config(path: &Path) -> Result<()> {
     if errors.is_empty() {
         println!("配置正常：{}", path.display());
         let resolved = cfg.resolve()?;
-        println!("  asr  {}", resolved.asr.url);
-        println!("  llm  {}", resolved.llm.url);
-        for ep in [&resolved.asr, &resolved.llm] {
-            let len = ep.api_key.chars().count();
-            println!(
-                "  key  {}…（{} 位）",
-                ep.api_key.chars().take(4).collect::<String>(),
-                len
-            );
+
+        match resolved.backend {
+            config::Backend::Minimax => {
+                println!("  识别  minimax  {}", resolved.asr.url);
+                let ep = &resolved.asr;
+                println!(
+                    "  key   {}…（{} 位）",
+                    ep.api_key.chars().take(4).collect::<String>(),
+                    ep.api_key.chars().count()
+                );
+            }
+            config::Backend::Sherpa => {
+                if let Some(s) = &resolved.sherpa {
+                    println!("  识别  sherpa / {}（本机，{} 线程）", s.model, s.num_threads);
+                    println!("  encoder  {}", s.encoder);
+                    println!("  decoder  {}", s.decoder);
+                    if !s.joiner.is_empty() {
+                        println!("  joiner   {}", s.joiner);
+                    }
+                    println!("  tokens   {}", s.tokens);
+                }
+            }
         }
+
+        println!("  修订  {}", resolved.llm.url);
+        let ep = &resolved.llm;
+        println!(
+            "  key   {}…（{} 位）",
+            ep.api_key.chars().take(4).collect::<String>(),
+            ep.api_key.chars().count()
+        );
         Ok(())
     } else {
         for e in &errors {
@@ -151,7 +177,7 @@ fn list_devices() -> Result<()> {
     };
     let silence = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1200));
 
-    match audio::capture::start(None, silence, sink) {
+    match audio::capture::start(None, silence, sink, None) {
         Ok(session) => {
             println!("麦克风启动成功，持续 800ms 后关闭。");
             std::thread::sleep(std::time::Duration::from_millis(800));

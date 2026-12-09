@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::audio::capture::{self, AudioSession};
 use crate::config;
-use crate::config::{Resolved, Settings};
+use crate::config::{Backend, Resolved, Settings, SherpaConfig};
 use crate::defaults::*;
 use crate::editor::Document;
 use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
@@ -51,6 +51,8 @@ pub struct VoiceApp {
     autosave_path: PathBuf,
     session_path: PathBuf,
     last_autosave: Instant,
+    backend: Backend,
+    sherpa: Option<SherpaConfig>,
 
     doc: Document,
     file: Option<PathBuf>,
@@ -116,13 +118,6 @@ impl VoiceApp {
         let (asr_tx, asr_rx) = tokio::sync::mpsc::unbounded_channel();
         let (llm_tx, llm_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        pipeline::spawn_asr(
-            &handle,
-            cfg.asr.clone(),
-            ui_tx.clone(),
-            asr_rx,
-            cc.egui_ctx.clone(),
-        );
         pipeline::spawn_llm(
             &handle,
             cfg.llm.clone(),
@@ -131,6 +126,15 @@ impl VoiceApp {
             llm_rx,
             cc.egui_ctx.clone(),
         );
+        if cfg.backend == Backend::Minimax {
+            pipeline::spawn_asr(
+                &handle,
+                cfg.asr.clone(),
+                ui_tx.clone(),
+                asr_rx,
+                cc.egui_ctx.clone(),
+            );
+        }
 
         let devices = capture::list_devices();
         let device = capture::default_device_name().or_else(|| devices.first().cloned());
@@ -142,6 +146,8 @@ impl VoiceApp {
             autosave_path,
             session_path,
             last_autosave: Instant::now(),
+            backend: cfg.backend,
+            sherpa: cfg.sherpa.clone(),
             doc: Document::new(),
             file: None,
             encoding: Encoding::Utf8,
@@ -323,7 +329,17 @@ impl VoiceApp {
             ui_tx: self.ui_tx.clone(),
             ctx: self.ctx.clone(),
         };
-        match capture::start(self.device.as_deref(), self.silence_ms.clone(), sink) {
+        let local = if self.backend == Backend::Sherpa {
+            self.sherpa.clone()
+        } else {
+            None
+        };
+        match capture::start(
+            self.device.as_deref(),
+            self.silence_ms.clone(),
+            sink,
+            local,
+        ) {
             Ok(session) => {
                 self.audio = Some(session);
                 self.muted = false;

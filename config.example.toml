@@ -11,14 +11,14 @@ base_url = "https://api.minimax.cn"
 api_key  = ""
 model    = "asr-1.0"
 
-# 本机流式识别：把上面改成 backend = "sherpa" 并取消下面几行的注释。
-# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载
-# （流式 Paraformer 中英双语，或流式 Zipformer bilingual zh-en）。
+# 本机流式识别：把上面改成 backend = "sherpa"，并取消下面几行的注释。
+# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载，推荐流式 Paraformer 中英双语：
+#   sherpa-onnx-streaming-paraformer-bilingual-zh-en
+# 或者流式 Zipformer 中英双语（需要 model = "zipformer" 和 joiner 文件）。
+# 只填 dir 即可，程序自己找 encoder / decoder / tokens。
 # [sherpa]
-# model       = "paraformer"        # paraformer 或 zipformer
-# encoder     = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/encoder.int8.onnx"
-# decoder     = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/decoder.int8.onnx"
-# tokens      = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/tokens.txt"
+# model       = "paraformer"
+# dir         = "C:/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en"
 # num_threads = 2
 
 # 大语言模型：把刚说的那段话修订成书面文字
