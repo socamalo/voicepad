@@ -56,7 +56,6 @@ target\release\voicepad.exe
 
 | 快捷键 | 作用 |
 |---|---|
-| F9 | 静音 / 取消静音 |
 | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S | 新建 / 打开 / 保存 / 另存为 |
 | Ctrl+Z / Ctrl+Y | 撤销 / 重做 |
 | Ctrl+F / Ctrl+H | 查找 / 替换 |

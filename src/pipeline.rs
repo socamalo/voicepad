@@ -64,14 +64,26 @@ pub fn spawn_asr(
 
             match job {
                 AsrJob::Chunk { seg, mut samples } => {
-                    // 同一段后面已经排队的音频直接并进来，少发一次请求、也少踩一次限流。
-                    while let Ok(next) = rx.try_recv() {
-                        match next {
-                            AsrJob::Chunk { seg: s, samples: more } if s == seg => {
+                    // 同一段后面已经排队的音频并进来，少发一次请求、也少踩一次限流；
+                    // 但合并到 3 秒就停，避免攒出一个很长的片段把首字拖慢。
+                    while samples.len() < 3 * defaults::SAMPLE_RATE as usize {
+                        match rx.try_recv() {
+                            Ok(AsrJob::Chunk { seg: s, samples: more }) if s == seg => {
                                 samples.extend_from_slice(&more);
                             }
-                            other => deferred.push_back(other),
+                            Ok(other) => {
+                                deferred.push_back(other);
+                                break;
+                            }
+                            Err(_) => break,
                         }
+                    }
+
+                    if std::env::var("VOICEPAD_DEBUG").is_ok() {
+                        eprintln!(
+                            "asr chunk seg={seg} {}ms",
+                            samples.len() as u64 * 1000 / defaults::SAMPLE_RATE as u64
+                        );
                     }
 
                     let wav = wav::encode_pcm16(&samples, defaults::SAMPLE_RATE);
@@ -95,6 +107,12 @@ pub fn spawn_asr(
 
                     match res {
                         Ok(text) => {
+                            if std::env::var("VOICEPAD_DEBUG").is_ok() {
+                                eprintln!(
+                                    "asr done seg={seg} {}ms",
+                                    started.elapsed().as_millis()
+                                );
+                            }
                             texts.entry(seg).or_default().push_str(&text);
                         }
                         Err(e) => {

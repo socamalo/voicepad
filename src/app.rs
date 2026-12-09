@@ -378,10 +378,14 @@ impl VoiceApp {
                 if seg < self.min_seg {
                     return;
                 }
+                let range = self.cursor_range();
+                let follow = self.follow_cursor(range);
                 let cursor = self.cursor_char();
-                let (changed, new_cursor) = self.doc.asr_append(seg, &text, cursor);
+                let (changed, new_cursor) = self.doc.asr_append(seg, &text, cursor, follow);
                 if changed {
-                    self.set_cursor(new_cursor);
+                    if follow {
+                        self.set_cursor(new_cursor);
+                    }
                     self.dirty = true;
                     self.status = "识别中".to_owned();
                 }
@@ -418,9 +422,13 @@ impl VoiceApp {
                     if !prev_snapshot.trim().is_empty() && prev_new != prev_snapshot {
                         let _ = self.doc.replace_prev_paragraph(&prev_snapshot, &prev_new);
                     }
+                    let range = self.cursor_range();
+                    let follow = self.follow_cursor(range);
                     let cursor = self.cursor_char();
-                    let (_, new_cursor) = self.doc.finish(seg, &cur, cursor);
-                    self.set_cursor(new_cursor);
+                    let (_, new_cursor) = self.doc.finish(seg, &cur, cursor, follow);
+                    if follow {
+                        self.set_cursor(new_cursor);
+                    }
                     self.push_undo_snapshot(&before);
                     self.dirty = true;
                     self.autosave();
@@ -623,9 +631,23 @@ impl VoiceApp {
         }
     }
 
+    fn cursor_range(&self) -> Option<egui::text::CCursorRange> {
+        TextEditState::load(&self.ctx, self.editor_id).and_then(|s| s.cursor.char_range())
+    }
+
+    /// 光标在文末且没有选区时，才让流式文字把光标带着走。
+    fn follow_cursor(&self, range: Option<egui::text::CCursorRange>) -> bool {
+        match range {
+            Some(r) => {
+                r.primary.index == r.secondary.index
+                    && r.primary.index.0 >= self.doc.text.chars().count()
+            }
+            None => true,
+        }
+    }
+
     fn cursor_char(&self) -> usize {
-        TextEditState::load(&self.ctx, self.editor_id)
-            .and_then(|s| s.cursor.char_range())
+        self.cursor_range()
             .map(|r| r.primary.index.0)
             .unwrap_or_else(|| self.doc.text.chars().count())
     }
@@ -763,12 +785,22 @@ impl VoiceApp {
 
     fn voice_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let label = if self.muted {
-                "已静音 (F9)"
+            let (label, color) = if self.muted {
+                ("● 已静音", Color32::from_rgb(140, 140, 140))
             } else {
-                "监听中 (F9)"
+                ("● 监听中", Color32::from_rgb(30, 150, 70))
             };
-            if ui.button(label).clicked() {
+            let button = egui::Button::new(
+                egui::RichText::new(label).color(Color32::WHITE).strong(),
+            )
+            .fill(color)
+            .min_size(egui::vec2(96.0, 22.0));
+
+            if ui
+                .add(button)
+                .on_hover_text("点击切换静音")
+                .clicked()
+            {
                 self.toggle_mute();
             }
 
@@ -1027,7 +1059,14 @@ impl VoiceApp {
                 if let Some(ms) = self.latency_asr {
                     ui.label(format!("识别首字 {ms}ms"));
                 }
-                ui.label(&self.status);
+                let color = match self.status.as_str() {
+                    "监听中" => Color32::from_rgb(30, 150, 70),
+                    "已静音" => Color32::from_rgb(140, 140, 140),
+                    "识别中" => Color32::from_rgb(30, 110, 200),
+                    "修订中" => Color32::from_rgb(200, 130, 20),
+                    _ => ui.visuals().text_color(),
+                };
+                ui.colored_label(color, &self.status);
             });
         });
     }
@@ -1067,16 +1106,7 @@ impl VoiceApp {
     }
 
     fn hotkeys(&mut self) {
-        let (f9, cmd, shift) = self.ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::F9),
-                i.modifiers.command,
-                i.modifiers.shift,
-            )
-        });
-        if f9 {
-            self.toggle_mute();
-        }
+        let (cmd, shift) = self.ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
         if !cmd {
             return;
         }
@@ -1133,10 +1163,14 @@ impl eframe::App for VoiceApp {
         self.hotkeys();
 
         let now = ctx.input(|i| i.time);
+        let range = self.cursor_range();
+        let follow = self.follow_cursor(range);
         let cursor = self.cursor_char();
-        let (changed, new_cursor) = self.doc.tick(now, cursor);
+        let (changed, new_cursor) = self.doc.tick(now, cursor, follow);
         if changed {
-            self.set_cursor(new_cursor);
+            if follow {
+                self.set_cursor(new_cursor);
+            }
             ctx.request_repaint();
         }
 

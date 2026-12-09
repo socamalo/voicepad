@@ -17,7 +17,7 @@ pub const CHUNK_GAP_MS: u32 = 150;
 /// 连说不停时，单块最长秒数。
 pub const CHUNK_MAX_S: f32 = 2.5;
 /// 第一块更短，让首字尽快上屏。
-pub const FIRST_CHUNK_S: f32 = 0.6;
+pub const FIRST_CHUNK_S: f32 = 0.4;
 /// 定稿前是否对整段再做一次完整识别。开启会多等 1-2 秒。
 pub const FINAL_FULL_PASS: bool = false;
 /// 单段最长秒数，超过强制定稿。

@@ -56,14 +56,14 @@ pub fn run() -> anyhow::Result<()> {
 
     // 逐字变形成本
     let mut doc = Document::new();
-    doc.asr_append(1, &"原始语音文字".repeat(250), 0);
+    doc.asr_append(1, &"原始语音文字".repeat(250), 0, true);
     doc.begin_revision(1, "");
     doc.set_target(1, &"修订后的文字".repeat(200));
     let start = Instant::now();
     let mut steps = 0;
     let mut cursor = 0;
     for _ in 0..2000 {
-        let (changed, c) = doc.tick(0.0, cursor);
+        let (changed, c) = doc.tick(0.0, cursor, true);
         cursor = c;
         if !changed {
             break;
