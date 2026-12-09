@@ -1,6 +1,6 @@
 //! 后台管线：识别任务与修订任务各一条，按队列串行。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -51,10 +51,29 @@ pub fn spawn_asr(
     handle.spawn(async move {
         let client = AsrClient::new(&cfg);
         let mut texts: HashMap<u64, String> = HashMap::new();
+        let mut deferred: VecDeque<AsrJob> = VecDeque::new();
 
-        while let Some(job) = rx.recv().await {
+        loop {
+            let job = match deferred.pop_front() {
+                Some(job) => job,
+                None => match rx.recv().await {
+                    Some(job) => job,
+                    None => break,
+                },
+            };
+
             match job {
-                AsrJob::Chunk { seg, samples } => {
+                AsrJob::Chunk { seg, mut samples } => {
+                    // 同一段后面已经排队的音频直接并进来，少发一次请求、也少踩一次限流。
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            AsrJob::Chunk { seg: s, samples: more } if s == seg => {
+                                samples.extend_from_slice(&more);
+                            }
+                            other => deferred.push_back(other),
+                        }
+                    }
+
                     let wav = wav::encode_pcm16(&samples, defaults::SAMPLE_RATE);
                     let started = Instant::now();
                     let mut first = true;

@@ -20,7 +20,7 @@ use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
 
 #[derive(Default)]
 struct LayoutCache {
-    key: Option<(u64, u32, u32)>,
+    key: Option<(u64, u64, u32, u32, u64)>,
     galley: Option<Arc<egui::Galley>>,
 }
 
@@ -327,7 +327,14 @@ impl VoiceApp {
             }
             UiEvent::FirstTokenAsr { ms } => self.latency_asr = Some(ms),
             UiEvent::FirstTokenLlm { ms } => self.latency_llm = Some(ms),
-            UiEvent::Error { msg } => self.error = msg,
+            UiEvent::Error { msg } => {
+                // 限流是瞬时的，放状态栏提示，不当作致命错误。
+                if msg.contains("限流") {
+                    self.status = msg;
+                } else {
+                    self.error = msg;
+                }
+            }
         }
         self.ctx.request_repaint();
     }
@@ -770,22 +777,84 @@ impl VoiceApp {
         let font_size = self.font_size;
         let font_id = FontId::proportional(font_size);
         let color = ui.visuals().text_color();
-        let wrap_width = ui.available_width();
         let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font_id)).max(8.0);
         let viewport_rows = (ui.available_height() / row_h).floor().max(1.0) as usize;
+        let now = ui.input(|i| i.time);
+
+        // 流式文字与正文拼在同一份排版里，看起来就是输入框里正在打的字。
+        let mut tail_runs: Vec<(String, Option<Color32>)> = Vec::new();
+        let mut tail = String::new();
+        let mut fading = false;
+        for block in &self.doc.blocks {
+            let chars: Vec<char> = block.display.chars().collect();
+            let mut current = String::new();
+            let mut current_bg: Option<Color32> = None;
+            for (i, ch) in chars.iter().enumerate() {
+                let bg = if self.highlight {
+                    change_color(block, i, now)
+                } else {
+                    None
+                };
+                if bg.is_some() {
+                    fading = true;
+                }
+                if bg != current_bg {
+                    if !current.is_empty() {
+                        tail_runs.push((std::mem::take(&mut current), current_bg));
+                    }
+                    current_bg = bg;
+                }
+                current.push(*ch);
+            }
+            if !current.is_empty() {
+                tail_runs.push((current, current_bg));
+            }
+            tail.push_str(&block.display);
+        }
+
+        let fade_bucket = (now / 0.06) as u64;
         let cache = &mut self.layout;
 
         let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap: f32| -> Arc<egui::Galley> {
-            let text = buffer.as_str();
-            let key = (fnv(text.as_bytes()), wrap.to_bits(), font_size.to_bits());
+            let body = buffer.as_str();
+            let key = (
+                fnv(body.as_bytes()),
+                fnv(tail.as_bytes()),
+                wrap.to_bits(),
+                font_size.to_bits(),
+                if fading { fade_bucket } else { 0 },
+            );
             if cache.key == Some(key) {
                 if let Some(g) = &cache.galley {
                     return g.clone();
                 }
             }
-            let galley = ui
-                .ctx()
-                .fonts_mut(|f| f.layout(text.to_owned(), font_id.clone(), color, wrap));
+
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = wrap;
+            job.append(
+                body,
+                0.0,
+                TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+            for (text, bg) in &tail_runs {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: font_id.clone(),
+                        color,
+                        background: bg.unwrap_or(Color32::TRANSPARENT),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
             cache.key = Some(key);
             cache.galley = Some(galley.clone());
             galley
@@ -805,23 +874,34 @@ impl VoiceApp {
         }
         self.rows = output.galley.rows.len().max(1);
 
+        // 流式文字不在正文缓冲里，点击它会把光标顶到缓冲外，钳回来。
+        let max = self.doc.committed.chars().count();
+        if let Some(range) = output.cursor_range {
+            let p = range.primary.index.0;
+            let s = range.secondary.index.0;
+            if p > max || s > max {
+                let mut state = output.state.clone();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange {
+                    primary: egui::text::CCursor::new(egui::text::CharIndex(p.min(max))),
+                    secondary: egui::text::CCursor::new(egui::text::CharIndex(s.min(max))),
+                    h_pos: None,
+                }));
+                state.store(ui.ctx(), self.editor_id);
+            }
+        }
+
         let idx = output
             .cursor_range
-            .map(|r| r.primary.index.0)
-            .or_else(|| output.state.cursor.char_range().map(|r| r.primary.index.0))
+            .map(|r| r.primary.index.0.min(max))
+            .or_else(|| {
+                output
+                    .state
+                    .cursor
+                    .char_range()
+                    .map(|r| r.primary.index.0.min(max))
+            })
             .unwrap_or(0);
         self.cursor = line_col(&self.doc.committed, idx);
-
-        let now = ui.input(|i| i.time);
-        let jobs: Vec<LayoutJob> = self
-            .doc
-            .blocks
-            .iter()
-            .map(|b| block_job(b, &font_id, color, wrap_width, now, self.highlight))
-            .collect();
-        for job in jobs {
-            ui.add(egui::Label::new(job));
-        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1077,55 +1157,6 @@ fn load_file(path: &std::path::Path) -> std::io::Result<(String, Encoding, &'sta
 
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     Ok((text.replace("\r\n", "\n"), enc, newline))
-}
-
-fn block_job(
-    block: &Block,
-    font: &FontId,
-    color: Color32,
-    wrap: f32,
-    now: f64,
-    highlight: bool,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = wrap;
-
-    let chars: Vec<char> = block.display.chars().collect();
-    let mut segments: Vec<(String, Option<Color32>)> = Vec::new();
-    let mut current = String::new();
-    let mut current_bg: Option<Color32> = None;
-
-    for (i, ch) in chars.iter().enumerate() {
-        let bg = if highlight {
-            change_color(block, i, now)
-        } else {
-            None
-        };
-        if bg != current_bg {
-            if !current.is_empty() {
-                segments.push((std::mem::take(&mut current), current_bg));
-            }
-            current_bg = bg;
-        }
-        current.push(*ch);
-    }
-    if !current.is_empty() {
-        segments.push((current, current_bg));
-    }
-
-    for (text, bg) in segments {
-        job.append(
-            &text,
-            0.0,
-            TextFormat {
-                font_id: font.clone(),
-                color,
-                background: bg.unwrap_or(Color32::TRANSPARENT),
-                ..Default::default()
-            },
-        );
-    }
-    job
 }
 
 fn change_color(block: &Block, idx: usize, now: f64) -> Option<Color32> {

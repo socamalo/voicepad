@@ -20,6 +20,8 @@ pub struct Block {
     pub target: String,
     /// 是否已经进入修订阶段（用于状态显示）。
     pub revising: bool,
+    /// 创建这一段时插入的分隔换行长度（用于空修订时撤销这个换行）。
+    pub sep_at: Option<usize>,
     /// 最近改动的字符区间（字符下标），用于淡出底色。
     pub changes: Vec<Change>,
 }
@@ -58,11 +60,13 @@ impl Document {
             return false;
         }
         if !self.blocks.iter().any(|b| b.seg == seg) {
+            let sep_at = self.insert_separator();
             self.blocks.push(Block {
                 seg,
                 display: text.to_owned(),
                 target: text.to_owned(),
                 revising: false,
+                sep_at,
                 changes: Vec::new(),
             });
             return true;
@@ -74,6 +78,15 @@ impl Document {
             return true;
         }
         false
+    }
+
+    /// 创建流式段时先把段落分隔补上，返回插入后的长度（没插入返回 None）。
+    fn insert_separator(&mut self) -> Option<usize> {
+        if self.committed.is_empty() || self.committed.ends_with('\n') || SEPARATOR.is_empty() {
+            return None;
+        }
+        self.committed.push('\n');
+        Some(self.committed.len())
     }
 
     /// 这一段说完了，进入修订阶段（显示文本暂不变）。
@@ -89,11 +102,13 @@ impl Document {
         if raw.is_empty() {
             return false;
         }
+        let sep_at = self.insert_separator();
         self.blocks.push(Block {
             seg,
             display: raw.to_owned(),
             target: raw.to_owned(),
             revising: true,
+            sep_at,
             changes: Vec::new(),
         });
         let _ = now;
@@ -113,9 +128,14 @@ impl Document {
         let Some(pos) = self.blocks.iter().position(|b| b.seg == seg) else {
             return false;
         };
-        self.blocks.remove(pos);
+        let block = self.blocks.remove(pos);
         if !cur.trim().is_empty() {
             self.append_committed(cur);
+        } else if let Some(len) = block.sep_at {
+            // 这一段只是解释上一段的错词，正文没多出内容；把我们插的换行撤掉。
+            if self.committed.len() == len && self.committed.ends_with('\n') {
+                self.committed.pop();
+            }
         }
         true
     }
@@ -260,7 +280,7 @@ mod tests {
         let mut doc = Document::new();
         doc.append_committed("第一段。");
         doc.asr_append(1, "第二段", 0.0);
-        assert_eq!(doc.committed, "第一段。");
+        assert_eq!(doc.committed, "第一段。\n");
         settle(&mut doc);
         doc.finish_block(1, "第二段。");
         assert_eq!(doc.committed, "第一段。\n第二段。");
