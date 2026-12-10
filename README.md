@@ -36,40 +36,59 @@ system_prompt_extra = ""
 | 环节 | 本机实际在跑 | 说明 |
 |---|---|---|
 | 识别 | `sherpa` / `ctc`，`C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 首字 20 ms、实时率 0.055，6 段实测 5 段和大模型结果完全一致 |
-| 修订 | `MiniMax-M3.1-Flash`（`https://api.minimax.cn/v1`，OpenAI 兼容） | 云端，首字约 2–3 秒 |
+| 修订 | `qwen2.5:1.5b`，本机 Ollama（`http://127.0.0.1:11434/v1`） | 全离线，模型常驻内存后每段 0.5–1.6 秒 |
 
 `[llm]` 可以是任意 OpenAI 兼容接口，换供应商只改三行：
 
 | 字段 | 怎么填 |
 |---|---|
 | `base_url` | 填到 `/v1` 这一层，程序自己接 `/chat/completions` |
-| `api_key` | 必填；留空会去读环境变量 `MINIMAX_API_KEY` |
+| `api_key` | 必填；留空会去读环境变量 `MINIMAX_API_KEY`（Ollama 随便写 `ollama`） |
 | `model` | 供应商给的模型名，照抄，不要自己拼 |
+| `reasoning_effort` | 支持 thinking 的模型（MiniMax）填 `"low"` 最快；本机小模型不认这个参数，填 `""` 即不发送 |
 
-### 换成 Ollama（可选，本机没装）
+### 本机 Ollama 修订
 
-本机没有 Ollama（没装、没进程、11434 没在听），所以这里只写接法，不写「我们用的模型」——模型名以你拉完之后 `ollama list` 的输出为准。
+装 [Ollama](https://ollama.com/download)，拉模型，把 `[llm]` 指过去：
 
-1. 装 [Ollama](https://ollama.com/download)，拉一个中文模型：`ollama pull <模型名>`。
-2. 确认接口在跑：`curl http://127.0.0.1:11434/v1/models`。
-3. `config.toml` 的 `[llm]` 改成：
+```
+ollama pull qwen2.5:1.5b
+```
 
 ```toml
 [llm]
 base_url = "http://127.0.0.1:11434/v1"
 api_key  = "ollama"          # Ollama 不校验，但不能留空
-model    = "<ollama list 里的名字>"
+model    = "qwen2.5:1.5b"
+reasoning_effort = ""        # 小模型不认这个字段，留空就不发，否则 Ollama 直接 400
 system_prompt_extra = ""
 ```
 
-`[asr]` 保持本机 `backend = "sherpa"`，整条链路就不联网了。
+`[asr]` 保持 `backend = "sherpa"`，整条链路就不联网，声音和文字都不出机器。
 
-4. 验证：`voicepad --check-config` 应显示 `修订  http://127.0.0.1:11434/v1/chat/completions`，再用 `voicepad --transcribe-file test.wav` 跑一遍。
+实测（i7-1165G7，纯 CPU，模型已常驻；首个请求另有约 5–12 秒装载模型）：
 
-两点提醒（本机没跑过 Ollama，不给性能数字）：
+| 音频 | 识别 | 修订首字 | 修订整段 |
+|---|---|---|---|
+| 今天下午三点开会（3.4 s） | 0.10 s | 0.28 s | 0.54 s |
+| OpenAI/API/RTT（10.8 s） | 0.36 s | 0.48 s | 0.94 s |
+| 八合里逐字解释（17.3 s） | 0.52 s | 0.51 s | 1.57 s |
 
-- Ollama 的上下文窗口默认不大，提示词 + 上下文 + 上一段 + 本段容易超，超了会悄悄截掉开头，表现为修订跑偏。装完先把上下文调大（`OLLAMA_CONTEXT_LENGTH`，或 Modelfile 里 `PARAMETER num_ctx`）。
-- 首字延迟取决于你拉的模型大小和有没有独显。
+`qwen2.5:0.5b` 更快（整段 0.12–0.72 秒），但漏字更明显，只在追求极限速度时用。
+
+**小模型的边界**：0.5b / 1.5b 能把口水词、重复、改口、标点、英文大小写（`O喷AI`→`OpenAI`、`rtt`→`RTT`）整理好，但做不到「发现逐字解释→还原成词→替换前面同音错词」这种三步推理。上面那段八合里，两个小模型各跑 3 次都没还原成「八合里」。要这个能力就得用云端大模型（`MiniMax-M3.1-Flash`），延迟约 2–3 秒。
+
+换回云端 MiniMax：
+
+```toml
+[llm]
+base_url = "https://api.minimax.cn/v1"
+api_key  = ""
+model    = "MiniMax-M3.1-Flash"
+reasoning_effort = "low"
+```
+
+提醒：Ollama 的上下文窗口默认不大，提示词 + 上下文 + 上一段 + 本段容易超，超了会悄悄截掉开头，表现为修订跑偏。装完先把上下文调大（`OLLAMA_CONTEXT_LENGTH`，或 Modelfile 里 `PARAMETER num_ctx`）。
 
 ## 运行
 
@@ -230,7 +249,8 @@ num_threads = 2
 
 - 云端 MiniMax 的识别接口只收完整音频文件，不接受音频流，所以云端模式下文字比声音滞后约 1–2 秒（连续不停说时最长约 3.5 秒）。用 `[sherpa]` 本机识别就是边说边出字，首字 20 ms。
 - 编辑器基于 egui 的多行文本框，每次输入都会重排整篇文字。流式和空闲时不受文档大小影响（实测 50 万字仍 < 3 ms/帧），但大文档里打字会变慢：约 1 万字 7 ms/字，10 万字 76 ms/字。因此打开超过 2 MB 的文件会被拒绝，超过 100 KB 会提示「编辑可能变慢」。
-- 修订依赖模型的思考深度设置（代码内固定 `reasoning_effort = low`）；首字延迟受模型与网络影响，实测约 2–3 秒。
+- 本机修订用 `qwen2.5:1.5b`，逐字解释那种「八是数字的八……」收不回成一个词（0.5b / 1.5b 各测 3 次全失败），这类修订要换云端大模型。
+- 修订首字延迟受模型与网络影响：本机 1.5b 常驻后每段 0.5–1.6 秒，云端 MiniMax 约 2–3 秒。
 
 ## 开发
 

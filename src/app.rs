@@ -125,6 +125,7 @@ impl VoiceApp {
             &handle,
             cfg.llm.clone(),
             cfg.system_prompt_extra.clone(),
+            cfg.reasoning_effort.clone(),
             ui_tx.clone(),
             llm_rx,
             cc.egui_ctx.clone(),

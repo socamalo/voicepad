@@ -148,12 +148,13 @@ pub fn spawn_llm(
     handle: &tokio::runtime::Handle,
     cfg: ResolvedEndpoint,
     extra: String,
+    reasoning_effort: Option<String>,
     ui_tx: Sender<UiEvent>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LlmJob>,
     ctx: egui::Context,
 ) {
     handle.spawn(async move {
-        let client = LlmClient::new(&cfg, &extra);
+        let client = LlmClient::new(&cfg, &extra, reasoning_effort);
 
         while let Some(job) = rx.recv().await {
             let started = Instant::now();

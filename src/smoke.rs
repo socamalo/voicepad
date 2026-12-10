@@ -34,7 +34,7 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
     segmenter.flush(&mut events);
 
     let asr = AsrClient::new(&cfg.asr);
-    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra);
+    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra, cfg.reasoning_effort.clone());
     let mut texts: std::collections::HashMap<u64, String> = Default::default();
     let mut doc = Document::new();
 
@@ -167,7 +167,7 @@ pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra);
+    let llm = LlmClient::new(&cfg.llm, &cfg.system_prompt_extra, cfg.reasoning_effort.clone());
     let out = llm
         .revise("", "", &text, |cur| {
             print!("\r修订：{cur}");

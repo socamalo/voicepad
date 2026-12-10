@@ -69,8 +69,16 @@ pub struct LlmSection {
     #[serde(default)]
     pub api_key: String,
     pub model: String,
+    /// 推理深度：MiniMax 这类支持 thinking 的模型用 "low" 最快；
+    /// 本机 Ollama 的小模型不认这个参数，留空即不发送。
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
     #[serde(default)]
     pub system_prompt_extra: String,
+}
+
+fn default_reasoning_effort() -> String {
+    crate::defaults::REASONING_EFFORT.to_owned()
 }
 
 /// 校验通过、可以直接拼请求的配置。
@@ -81,6 +89,8 @@ pub struct Resolved {
     pub sherpa: Option<SherpaConfig>,
     pub llm: ResolvedEndpoint,
     pub system_prompt_extra: String,
+    /// None 表示不发这个字段（本机小模型不认）。
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -261,6 +271,10 @@ impl Config {
                 model: self.llm.model.trim().to_owned(),
             },
             system_prompt_extra: self.llm.system_prompt_extra.trim().to_owned(),
+            reasoning_effort: {
+                let e = self.llm.reasoning_effort.trim();
+                if e.is_empty() { None } else { Some(e.to_owned()) }
+            },
         })
     }
 }
@@ -405,6 +419,7 @@ mod tests {
                 api_key: "x".into(),
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
+                reasoning_effort: String::new(),
             },
         };
         assert_eq!(cfg.validate().len(), 1);
@@ -434,6 +449,7 @@ mod tests {
                 api_key: "x".into(),
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
+                reasoning_effort: String::new(),
             },
         };
         let errs = cfg.validate();
@@ -465,6 +481,7 @@ mod tests {
                 api_key: "x".into(),
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
+                reasoning_effort: String::new(),
             },
         };
         let errs = cfg.validate();

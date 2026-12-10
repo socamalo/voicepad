@@ -16,6 +16,7 @@ pub struct LlmClient {
     api_key: String,
     model: String,
     system: String,
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +30,7 @@ pub struct ReviseOutcome {
 }
 
 impl LlmClient {
-    pub fn new(cfg: &ResolvedEndpoint, extra: &str) -> Self {
+    pub fn new(cfg: &ResolvedEndpoint, extra: &str, reasoning_effort: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(90))
@@ -42,6 +43,7 @@ impl LlmClient {
             api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
             system: prompt::system_prompt(extra),
+            reasoning_effort,
         }
     }
 
@@ -53,16 +55,19 @@ impl LlmClient {
         cur: &str,
         mut on_content: impl FnMut(&str) + Send,
     ) -> Result<ReviseOutcome> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.model,
             "stream": true,
             "temperature": defaults::TEMPERATURE,
-            "reasoning_effort": defaults::REASONING_EFFORT,
             "messages": [
                 { "role": "system", "content": self.system },
                 { "role": "user", "content": prompt::user_prompt(context, prev, cur) },
             ],
         });
+        // 只有支持 thinking 的模型（MiniMax）才发；本机 Ollama 小模型收到会直接 400。
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning_effort"] = serde_json::Value::String(effort.clone());
+        }
 
         let resp = self
             .http

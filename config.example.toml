@@ -26,19 +26,22 @@ model    = "asr-1.0"
 # num_threads = 2
 
 # 大语言模型：把刚说的那段话修订成书面文字
+# 本机用的是 Ollama 本地模型，声音和文字都不出机器。
 [llm]
 # OpenAI 兼容接口，填到 /v1 这一层。程序自己拼 /chat/completions
-base_url = "https://api.minimax.cn/v1"
-# 留空则读环境变量 MINIMAX_API_KEY
-api_key  = ""
-model    = "MiniMax-M3.1-Flash"
+base_url = "http://127.0.0.1:11434/v1"
+# Ollama 不校验密钥，但不能留空（留空会去读 MINIMAX_API_KEY）
+api_key  = "ollama"
+# 本机实测：常驻后每段 0.5–1.6 秒。0.5b 更快但漏字多，只在追求极限速度时用
+model    = "qwen2.5:1.5b"
+# 小模型不认这个参数，留空就不发送；MiniMax 那类支持 thinking 的模型填 "low"
+reasoning_effort = ""
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
 system_prompt_extra = ""
 
-# 想全离线：识别用本机 sherpa，修订换成本机 Ollama（本机目前没装 Ollama）。
-# 模型名按你拉完之后 `ollama list` 的输出填，下面只是占位。
-# 装完先把上下文调大（OLLAMA_CONTEXT_LENGTH 或 Modelfile 的 PARAMETER num_ctx），
-# 默认窗口放不下提示词 + 上下文 + 上一段 + 本段。
-# base_url = "http://127.0.0.1:11434/v1"
-# api_key  = "ollama"      # Ollama 不校验，但不能留空
-# model    = "<ollama list 里的名字>"
+# 换回云端 MiniMax（能处理逐字解释这类需要推理的修订，延迟约 2–3 秒）：
+# base_url = "https://api.minimax.cn/v1"
+# api_key  = ""            # 留空则读环境变量 MINIMAX_API_KEY
+# model    = "MiniMax-M3.1-Flash"
+# reasoning_effort = "low"
+
