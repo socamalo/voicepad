@@ -29,6 +29,65 @@ system_prompt_extra = ""
 - 写错时启动会逐条告诉你哪个字段有问题；也可以 `voicepad --check-config` 先检查。
 - 内置的修订提示词在 `src/prompt.rs` 里，只有 `system_prompt_extra` 暴露给用户。
 
+## 用 Ollama 做本地修订（全离线）
+
+识别用本机 sherpa-onnx、修订用本机 Ollama，整条链路不联网，声音和文字都不出机器。
+
+1. 装 [Ollama](https://ollama.com/download)，拉一个中文模型：
+
+```
+ollama pull qwen2.5:7b
+```
+
+2. 确认 OpenAI 兼容接口在跑：
+
+```
+curl http://127.0.0.1:11434/v1/models
+```
+
+3. `config.toml` 改成下面这样：
+
+```toml
+[asr]
+backend = "sherpa"
+
+[sherpa]
+model       = "paraformer"
+dir         = "C:/models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en"
+num_threads = 2
+
+[llm]
+base_url = "http://127.0.0.1:11434/v1"
+api_key  = "ollama"
+model    = "qwen2.5:7b"
+system_prompt_extra = ""
+```
+
+| 字段 | 怎么填 |
+|---|---|
+| `base_url` | `http://127.0.0.1:11434/v1`，末尾要带 `/v1`，程序自己接 `/chat/completions` |
+| `api_key` | Ollama 不校验，但**不能留空**（留空会去读 `MINIMAX_API_KEY`），随便写一个 `ollama` |
+| `model` | `ollama list` 里的名字，例如 `qwen2.5:7b`、`qwen3:8b`、`llama3.1:8b` |
+
+4. 验证：
+
+```
+voicepad --check-config
+```
+
+应显示 `修订  http://127.0.0.1:11434/v1/chat/completions`，再用一段 wav 跑一遍整条链路：
+
+```
+voicepad --transcribe-file test.wav
+```
+
+注意事项：
+
+- **上下文要放大**。默认 `num_ctx` 是 2048，提示词加上下文、上一段、本段很容易超；超了模型会悄悄截掉开头，表现为修订结果跑偏。启动 Ollama 前设环境变量 `OLLAMA_CONTEXT_LENGTH=8192`，或在 Modelfile 里写 `PARAMETER num_ctx 8192` 再 `ollama create`。
+- **模型越小越快**。7B 在纯 CPU 上一秒只能出几个字，首字就要一两秒；有独显（8 GB 显存以上）建议 7B–14B，没有就用 `qwen2.5:3b`。
+- **首次请求慢**是模型在加载，之后 Ollama 会常驻内存约 5 分钟。
+- 只想换修订、识别仍走云端：把 `[asr]` 的 `backend` 留成 `minimax`，只改 `[llm]`。
+
 ## 运行
 
 ```
@@ -143,10 +202,14 @@ num_threads = 2
 
 ## 保存
 
-- 有未保存内容时每 3 秒自动落盘一次，每次语音定稿、按静音时也会立刻保存。
-- 已经有文件名的文档会直接写回原文件；还没有文件名时写到程序旁边的 `autosave.txt`，下次启动自动恢复并提示「已恢复上次的内容」。
-- 正常退出（关闭窗口且没有未保存内容）会清掉自动保存；强制结束进程留下的内容不会丢。
+开着就有文件，不用记得按保存：
+
+- 启动时在系统「文档」目录下建 `voicepad` 文件夹，新建一个按时间命名的 `.md`（例如 `2026-12-10 0846.md`），正文直接往里写；Ctrl+N 也在同一个文件夹里新建。
+- 有改动时最多隔 1 秒落一次盘；每次语音定稿、切到别的窗口、按静音、关窗口之前都会立刻写一次。
+- 写入用「临时文件 + 改名」覆盖，进程被强杀也不会留下写了一半的正文。
+- 程序旁边另外留一份 `autosave.txt` 和 `session.json`：目标文件写不进去（比如只读、被占用）时靠它兜底，下次启动提示「已恢复上次的内容」。
 - 恢复时会一并带回上次的编码与换行风格。
+- 正常退出（没有写不进去的内容）会清掉兜底文件。
 
 ## 快捷键
 

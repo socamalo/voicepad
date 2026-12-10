@@ -1,10 +1,13 @@
 //! 主界面：顶栏、编辑器、状态栏，以及和后台管线的对接。
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+/// 有改动时最多隔这么久就落盘一次。
+const AUTOSAVE_EVERY: Duration = Duration::from_secs(1);
 
 use crossbeam_channel::{Receiver, Sender};
 use egui::text::{LayoutJob, TextFormat};
@@ -182,21 +185,73 @@ impl VoiceApp {
             close_confirm: false,
         };
         app.resume_audio();
-        app.restore_session();
+        let restored = app.restore_session();
+        app.ensure_file();
+        if restored {
+            app.status = "已恢复上次的内容".to_owned();
+        }
         app.spawn_demo();
         app
     }
 
     // ── 自动保存 ────────────────────────────────────────────
 
-    /// 启动时恢复上次没来得及保存的内容。
-    fn restore_session(&mut self) {
-        let Ok(text) = std::fs::read_to_string(&self.autosave_path) else {
+    /// 新文档默认放这里：系统「文档」目录下的 voicepad 文件夹。
+    fn default_dir() -> PathBuf {
+        let base = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("voicepad")
+    }
+
+    /// 在目录里找一个没用过的文件名：`2026-12-10 1031.md`，重名加序号。
+    fn new_path(dir: &Path) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H%M").to_string();
+        let mut path = dir.join(format!("{stamp}.md"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stamp}-{n}.md"));
+            n += 1;
+        }
+        Ok(path)
+    }
+
+    /// 保证任何时候都有一个本地文件：启动时没有文件就新建一个，并立刻把正文写进去。
+    fn ensure_file(&mut self) {
+        self.ensure_file_in(Self::default_dir());
+    }
+
+    fn ensure_file_in(&mut self, dir: PathBuf) {
+        if self.file.is_some() {
             return;
+        }
+        match Self::new_path(&dir) {
+            Ok(path) => {
+                self.file = Some(path.clone());
+                self.dirty = true;
+                // 走一遍自动保存：正文写进新文件，同时记下文件名，下次启动还能找回。
+                self.autosave();
+                if self.dirty {
+                    self.error = format!("新建文件失败：无法写入 {}", path.display());
+                } else {
+                    self.status = format!("新文件：{}", path.display());
+                }
+            }
+            Err(e) => {
+                self.error = format!("新建文件失败：{e}；内容仍在自动保存里");
+            }
+        }
+    }
+
+    /// 启动时恢复上次没来得及保存的内容。返回是否真的恢复了文字。
+    fn restore_session(&mut self) -> bool {
+        let Ok(text) = std::fs::read_to_string(&self.autosave_path) else {
+            return false;
         };
         if text.trim().is_empty() {
             self.discard_autosave();
-            return;
+            return false;
         }
 
         self.doc.text = text;
@@ -222,10 +277,10 @@ impl VoiceApp {
         }
 
         self.dirty = true;
-        self.status = "已恢复上次的内容".to_owned();
+        true
     }
 
-    /// 每 3 秒、每次语音定稿、每次静音都会写一次，尽量不丢字。
+    /// 有改动就写一次：绑定了文件就直接写进文件，同时留一份自动保存。
     fn autosave(&mut self) {
         let _ = std::fs::write(&self.autosave_path, &self.doc.text);
 
@@ -271,7 +326,7 @@ impl VoiceApp {
                 b.into_owned()
             }
         };
-        std::fs::write(path, bytes)
+        write_atomic(path, &bytes)
     }
 
     /// 仅用于开发调试：VOICEPAD_DEMO=1 时模拟一段语音与修订，方便在没有麦克风的机器上看界面。
@@ -558,6 +613,17 @@ impl VoiceApp {
 
     fn new_doc(&mut self) {
         self.settle_blocks();
+        // 已经是空文档且文件也在，就不必再新建一个空文件堆在「文档」里。
+        if self.doc.text.trim().is_empty() && self.file.is_some() {
+            self.status = if self.muted { "已静音" } else { "监听中" }.to_owned();
+            return;
+        }
+        let dir = self
+            .file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(Self::default_dir);
         self.doc = Document::new();
         self.file = None;
         self.dirty = false;
@@ -565,7 +631,10 @@ impl VoiceApp {
         self.drop_pending();
         self.reset_undo();
         self.discard_autosave();
-        self.status = if self.muted { "已静音" } else { "监听中" }.to_owned();
+        self.ensure_file_in(dir);
+        if self.error.is_empty() {
+            self.status = if self.muted { "已静音" } else { "监听中" }.to_owned();
+        }
     }
 
     fn open_dialog(&mut self) {
@@ -821,7 +890,7 @@ impl VoiceApp {
             let (label, color) = if self.muted {
                 ("● 已静音", Color32::from_rgb(140, 140, 140))
             } else {
-                ("● 监听中", Color32::from_rgb(30, 150, 70))
+                ("● 监听中", Color32::from_rgb(205, 40, 40))
             };
             let button = egui::Button::new(
                 egui::RichText::new(label).color(Color32::WHITE).strong(),
@@ -1093,7 +1162,7 @@ impl VoiceApp {
                     ui.label(format!("识别首字 {ms}ms"));
                 }
                 let color = match self.status.as_str() {
-                    "监听中" => Color32::from_rgb(30, 150, 70),
+                    "监听中" => Color32::from_rgb(205, 40, 40),
                     "已静音" => Color32::from_rgb(140, 140, 140),
                     "识别中" => Color32::from_rgb(30, 110, 200),
                     "修订中" => Color32::from_rgb(200, 130, 20),
@@ -1184,6 +1253,10 @@ impl eframe::App for VoiceApp {
         let ctx = ui.ctx().clone();
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            // 关窗口前先把能落盘的都写掉，再决定要不要问。
+            if self.dirty {
+                self.autosave();
+            }
             if self.dirty && !self.close_confirm {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
@@ -1207,7 +1280,9 @@ impl eframe::App for VoiceApp {
             ctx.request_repaint();
         }
 
-        if self.dirty && self.last_autosave.elapsed() >= Duration::from_secs(3) {
+        // 有改动就尽快落盘；窗口切到后台时立刻写一次。
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if self.dirty && (self.last_autosave.elapsed() >= AUTOSAVE_EVERY || !focused) {
             self.autosave();
         }
 
@@ -1328,6 +1403,24 @@ fn load_file(path: &std::path::Path) -> std::io::Result<(String, Encoding, &'sta
 
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     Ok((text.replace("\r\n", "\n"), enc, newline))
+}
+
+/// 先写同目录的临时文件再改名覆盖，进程被强杀也不会留下写了一半的正文。
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "voicepad".to_owned());
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // 改名失败（比如另一个进程占着目标文件）时退回直接写。
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, bytes)
+        }
+    }
 }
 
 fn change_color(ranges: &[(usize, usize, f64)], idx: usize, now: f64) -> Option<Color32> {

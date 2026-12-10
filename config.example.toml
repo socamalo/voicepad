@@ -34,3 +34,10 @@ api_key  = ""
 model    = "MiniMax-M3.1-Flash"
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
 system_prompt_extra = ""
+
+# 想全离线：识别用本机 sherpa，修订用本机 Ollama，把上面 [llm] 换成这三行。
+# Ollama 不校验密钥，但 api_key 不能留空（留空会去读 MINIMAX_API_KEY）。
+# 记得把 Ollama 的上下文放大：OLLAMA_CONTEXT_LENGTH=8192。
+# base_url = "http://127.0.0.1:11434/v1"
+# api_key  = "ollama"
+# model    = "qwen2.5:7b"
