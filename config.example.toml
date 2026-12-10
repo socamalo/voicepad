@@ -35,9 +35,10 @@ model    = "MiniMax-M3.1-Flash"
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
 system_prompt_extra = ""
 
-# 想全离线：识别用本机 sherpa，修订用本机 Ollama，把上面 [llm] 换成这三行。
-# Ollama 不校验密钥，但 api_key 不能留空（留空会去读 MINIMAX_API_KEY）。
-# 记得把 Ollama 的上下文放大：OLLAMA_CONTEXT_LENGTH=8192。
+# 想全离线：识别用本机 sherpa，修订换成本机 Ollama（本机目前没装 Ollama）。
+# 模型名按你拉完之后 `ollama list` 的输出填，下面只是占位。
+# 装完先把上下文调大（OLLAMA_CONTEXT_LENGTH 或 Modelfile 的 PARAMETER num_ctx），
+# 默认窗口放不下提示词 + 上下文 + 上一段 + 本段。
 # base_url = "http://127.0.0.1:11434/v1"
-# api_key  = "ollama"
-# model    = "qwen2.5:7b"
+# api_key  = "ollama"      # Ollama 不校验，但不能留空
+# model    = "<ollama list 里的名字>"

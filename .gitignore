@@ -3,3 +3,4 @@ config.toml
 settings.json
 autosave.txt
 session.json
+/target-stage

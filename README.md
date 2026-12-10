@@ -29,64 +29,47 @@ system_prompt_extra = ""
 - 写错时启动会逐条告诉你哪个字段有问题；也可以 `voicepad --check-config` 先检查。
 - 内置的修订提示词在 `src/prompt.rs` 里，只有 `system_prompt_extra` 暴露给用户。
 
-## 用 Ollama 做本地修订（全离线）
+## 修订接口
 
-识别用本机 sherpa-onnx、修订用本机 Ollama，整条链路不联网，声音和文字都不出机器。
+本机在用的组合，文档示例都以它为准：
 
-1. 装 [Ollama](https://ollama.com/download)，拉一个中文模型：
+| 环节 | 本机实际在跑 | 说明 |
+|---|---|---|
+| 识别 | `sherpa` / `ctc`，`C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 首字 20 ms、实时率 0.055，6 段实测 5 段和大模型结果完全一致 |
+| 修订 | `MiniMax-M3.1-Flash`（`https://api.minimax.cn/v1`，OpenAI 兼容） | 云端，首字约 2–3 秒 |
 
-```
-ollama pull qwen2.5:7b
-```
-
-2. 确认 OpenAI 兼容接口在跑：
-
-```
-curl http://127.0.0.1:11434/v1/models
-```
-
-3. `config.toml` 改成下面这样：
-
-```toml
-[asr]
-backend = "sherpa"
-
-[sherpa]
-model       = "paraformer"
-dir         = "C:/models/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en"
-num_threads = 2
-
-[llm]
-base_url = "http://127.0.0.1:11434/v1"
-api_key  = "ollama"
-model    = "qwen2.5:7b"
-system_prompt_extra = ""
-```
+`[llm]` 可以是任意 OpenAI 兼容接口，换供应商只改三行：
 
 | 字段 | 怎么填 |
 |---|---|
-| `base_url` | `http://127.0.0.1:11434/v1`，末尾要带 `/v1`，程序自己接 `/chat/completions` |
-| `api_key` | Ollama 不校验，但**不能留空**（留空会去读 `MINIMAX_API_KEY`），随便写一个 `ollama` |
-| `model` | `ollama list` 里的名字，例如 `qwen2.5:7b`、`qwen3:8b`、`llama3.1:8b` |
+| `base_url` | 填到 `/v1` 这一层，程序自己接 `/chat/completions` |
+| `api_key` | 必填；留空会去读环境变量 `MINIMAX_API_KEY` |
+| `model` | 供应商给的模型名，照抄，不要自己拼 |
 
-4. 验证：
+### 换成 Ollama（可选，本机没装）
 
+本机没有 Ollama（没装、没进程、11434 没在听），所以这里只写接法，不写「我们用的模型」——模型名以你拉完之后 `ollama list` 的输出为准。
+
+1. 装 [Ollama](https://ollama.com/download)，拉一个中文模型：`ollama pull <模型名>`。
+2. 确认接口在跑：`curl http://127.0.0.1:11434/v1/models`。
+3. `config.toml` 的 `[llm]` 改成：
+
+```toml
+[llm]
+base_url = "http://127.0.0.1:11434/v1"
+api_key  = "ollama"          # Ollama 不校验，但不能留空
+model    = "<ollama list 里的名字>"
+system_prompt_extra = ""
 ```
-voicepad --check-config
-```
 
-应显示 `修订  http://127.0.0.1:11434/v1/chat/completions`，再用一段 wav 跑一遍整条链路：
+`[asr]` 保持本机 `backend = "sherpa"`，整条链路就不联网了。
 
-```
-voicepad --transcribe-file test.wav
-```
+4. 验证：`voicepad --check-config` 应显示 `修订  http://127.0.0.1:11434/v1/chat/completions`，再用 `voicepad --transcribe-file test.wav` 跑一遍。
 
-注意事项：
+两点提醒（本机没跑过 Ollama，不给性能数字）：
 
-- **上下文要放大**。默认 `num_ctx` 是 2048，提示词加上下文、上一段、本段很容易超；超了模型会悄悄截掉开头，表现为修订结果跑偏。启动 Ollama 前设环境变量 `OLLAMA_CONTEXT_LENGTH=8192`，或在 Modelfile 里写 `PARAMETER num_ctx 8192` 再 `ollama create`。
-- **模型越小越快**。7B 在纯 CPU 上一秒只能出几个字，首字就要一两秒；有独显（8 GB 显存以上）建议 7B–14B，没有就用 `qwen2.5:3b`。
-- **首次请求慢**是模型在加载，之后 Ollama 会常驻内存约 5 分钟。
-- 只想换修订、识别仍走云端：把 `[asr]` 的 `backend` 留成 `minimax`，只改 `[llm]`。
+- Ollama 的上下文窗口默认不大，提示词 + 上下文 + 上一段 + 本段容易超，超了会悄悄截掉开头，表现为修订跑偏。装完先把上下文调大（`OLLAMA_CONTEXT_LENGTH`，或 Modelfile 里 `PARAMETER num_ctx`）。
+- 首字延迟取决于你拉的模型大小和有没有独显。
 
 ## 运行
 
@@ -107,7 +90,15 @@ target\release\voicepad.exe
 
 ## 本机识别（sherpa-onnx）
 
-默认走云端 MiniMax。想彻底离线、而且首字更快，可以换成本机 sherpa-onnx 流式识别：
+默认走云端 MiniMax。本机当前跑的是本机识别，`voicepad --check-config` 的输出就是下面这段：
+
+```
+识别  sherpa / ctc（本机，2 线程）
+模型  C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13/ctc-epoch-20-avg-1-chunk-16-left-128.int8.onnx
+tokens  C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13/tokens.txt
+```
+
+换成这个配置的步骤：
 
 1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型。
 2. 在 `config.toml` 里改：
@@ -190,8 +181,7 @@ num_threads = 2
 | 粤语 | `姚某引知高旺在屋到海底回` | `有无人知道湾仔活道系点去` |
 | 粤语 | `王海旺大兴搞农汤林海都当下楼啊` | `我喺黄大仙九龙塘联合道荡失楼` |
 
-`trilingual` 还能认四川话、天津话、河南话这些方言，代价只比双语版慢一点点
-（首字 44 ms、实时率 0.074，对比双语的 46 ms、0.077）。
+`trilingual` 还能认四川话、天津话、河南话这些方言，代价只比双语版慢一点点，具体数字见上面那张表。
 
 ### 基准怎么做的
 
@@ -238,7 +228,7 @@ num_threads = 2
 
 ## 已知限制
 
-- MiniMax 的识别接口只收完整音频文件，不接受音频流，所以文字比声音滞后约 1–2 秒（连续不停说时最长约 3.5 秒）。毫秒级流式需要本地流式模型，本程序不含——改用 `[sherpa]` 段即可，本机流式模型的延迟见上面的实测表。
+- 云端 MiniMax 的识别接口只收完整音频文件，不接受音频流，所以云端模式下文字比声音滞后约 1–2 秒（连续不停说时最长约 3.5 秒）。用 `[sherpa]` 本机识别就是边说边出字，首字 20 ms。
 - 编辑器基于 egui 的多行文本框，每次输入都会重排整篇文字。流式和空闲时不受文档大小影响（实测 50 万字仍 < 3 ms/帧），但大文档里打字会变慢：约 1 万字 7 ms/字，10 万字 76 ms/字。因此打开超过 2 MB 的文件会被拒绝，超过 100 KB 会提示「编辑可能变慢」。
 - 修订依赖模型的思考深度设置（代码内固定 `reasoning_effort = low`）；首字延迟受模型与网络影响，实测约 2–3 秒。
 
