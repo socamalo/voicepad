@@ -11,6 +11,7 @@ mod editor;
 mod llm;
 mod local_asr;
 mod logging;
+mod priority;
 mod pipeline;
 mod prompt;
 mod smoke;
@@ -27,6 +28,7 @@ enum Mode {
     Bench,
     BenchAsr(PathBuf),
     Transcribe(PathBuf),
+    ProbeLlm(String),
 }
 
 fn main() {
@@ -37,6 +39,7 @@ fn main() {
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
+    priority::tune();
     if let Err(e) = run() {
         logging::error(format!("{e:#}"));
         std::process::exit(1);
@@ -72,6 +75,16 @@ fn run() -> Result<()> {
                     mode = Mode::Transcribe(PathBuf::from(p));
                 }
             }
+            "--probe-llm" => {
+                i += 1;
+                let text = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        "呃，我们用O喷AI的API测试rtt延迟，大概呢两百毫秒，就是说还行。".to_owned()
+                    });
+                mode = Mode::ProbeLlm(text);
+            }
             "-h" | "--help" => {
                 print_help();
                 return Ok(());
@@ -105,6 +118,11 @@ fn run() -> Result<()> {
             } else {
                 rt.block_on(smoke::transcribe_file(cfg, &path))
             }
+        }
+        Mode::ProbeLlm(text) => {
+            let cfg = config::load(&config_path)?.resolve()?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(smoke::probe_llm(cfg, &text))
         }
         Mode::Gui => {
             let cfg = match config::load(&config_path).and_then(|c| c.resolve()) {

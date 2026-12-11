@@ -156,7 +156,11 @@ pub fn spawn_llm(
 ) {
     handle.spawn(async move {
         let client = LlmClient::new(&cfg, &extra, reasoning_effort, compact);
-        client.warmup().await;
+        // 只有本机模型需要预热和保温；云端每次现算，别白发请求。
+        let local = cfg.url.contains("127.0.0.1") || cfg.url.contains("localhost");
+        if local {
+            client.warmup().await;
+        }
 
         loop {
             // 空闲超过 4 分钟就再打一次，别让 Ollama 把模型卸载掉。
@@ -166,7 +170,9 @@ pub fn spawn_llm(
                 Ok(Some(job)) => job,
                 Ok(None) => break,
                 Err(_) => {
-                    client.warmup().await;
+                    if local {
+                        client.warmup().await;
+                    }
                     continue;
                 }
             };

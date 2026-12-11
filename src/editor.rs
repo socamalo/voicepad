@@ -131,6 +131,11 @@ impl Document {
                 _ => out.push(m),
             }
         }
+        // 长时间使用会攒下很多小段标记，留最近一段就够，别让渲染和内存无上限增长。
+        const KEEP: usize = 400;
+        if out.len() > KEEP {
+            out.drain(..out.len() - KEEP);
+        }
         self.marks = out;
     }
 

@@ -14,8 +14,45 @@ use crate::editor::Document;
 use crate::llm::LlmClient;
 use crate::local_asr::LocalAsr;
 
-pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {
-    let (samples, rate) = read_wav(path)?;
+/// 只测修订：给一段文字，跑一遍真实请求并打印耗时。用来判断慢在提示词还是生成。
+pub async fn probe_llm(cfg: Resolved, text: &str) -> Result<()> {
+    use crate::llm::LlmClient;
+    let client = LlmClient::new(
+        &cfg.llm,
+        &cfg.system_prompt_extra,
+        cfg.reasoning_effort.clone(),
+        cfg.compact,
+    );
+    println!("接口 {}  模型 {}", cfg.llm.url, cfg.llm.model);
+    println!("输入 {} 字：{}", text.chars().count(), text);
+    println!("预热：{:?} ms", client.warmup().await);
+
+    for i in 1..=3 {
+        let started = std::time::Instant::now();
+        let mut first: Option<u128> = None;
+        let res = client
+            .revise("", "", text, |_p| {
+                if first.is_none() {
+                    first = Some(started.elapsed().as_millis());
+                }
+            })
+            .await;
+        match res {
+            Ok(out) => println!(
+                "第 {i} 次：首字 {:?} ms，总 {} ms，{} 字，截断={}：{}",
+                first,
+                started.elapsed().as_millis(),
+                out.cur.chars().count(),
+                out.truncated,
+                out.cur
+            ),
+            Err(e) => println!("第 {i} 次失败：{e:#}"),
+        }
+    }
+    Ok(())
+}
+
+pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {    let (samples, rate) = read_wav(path)?;
     let samples = if rate != SAMPLE_RATE {
         Resampler::new(rate, SAMPLE_RATE).process(&samples)
     } else {

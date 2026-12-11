@@ -25,26 +25,24 @@ model    = "asr-1.0"
 # dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13"
 # num_threads = 2
 
-# 大语言模型：把刚说的那段话修订成书面文字
-# 本机用的是 Ollama 本地模型，声音和文字都不出机器。
+# 大语言模型：把刚说的那段话修订成书面文字（云端）
 [llm]
 # OpenAI 兼容接口，填到 /v1 这一层。程序自己拼 /chat/completions
-base_url = "http://127.0.0.1:11434/v1"
-# Ollama 不校验密钥，但不能留空（留空会去读 MINIMAX_API_KEY）
-api_key  = "ollama"
-# 本机实测：常驻后每段 0.5–1.6 秒。0.5b 更快但漏字多，只在追求极限速度时用
-model    = "qwen2.5:1.5b"
-# 小模型不认这个参数，留空就不发送；MiniMax 那类支持 thinking 的模型填 "low"
-reasoning_effort = ""
-# 短提示词模式：只输出正文、不要标签，提示词短一半多，首字更快；
-# 代价是小模型的修订质量会掉一档。本机实测长提示词首字 0.5–0.7 秒，够用，所以默认关。
+base_url = "https://api.minimax.cn/v1"
+# 留空则读环境变量 MINIMAX_API_KEY
+api_key  = ""
+model    = "MiniMax-M3.1-Flash"
+# 支持 thinking 的模型用 "low" 最快
+reasoning_effort = "low"
+# 短提示词模式：只输出正文、不要标签，提示词短，首字更快；质量会掉一点，默认关
 compact = false
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
 system_prompt_extra = ""
 
-# 换回云端 MiniMax（能处理逐字解释这类需要推理的修订，延迟约 2–3 秒）：
-# base_url = "https://api.minimax.cn/v1"
-# api_key  = ""            # 留空则读环境变量 MINIMAX_API_KEY
-# model    = "MiniMax-M3.1-Flash"
-# reasoning_effort = "low"
+# 想全离线可以换本机 Ollama，但实测 1.5b / 3b 只能做标点和英文大小写，
+# 删语气词、还原术语都做不到（60 字测试三种提示词都只删了句首「呃」）。
+# base_url = "http://127.0.0.1:11434/v1"
+# api_key  = "ollama"      # 不能留空
+# model    = "qwen2.5:1.5b"
+# reasoning_effort = ""    # 小模型不认这个字段，发了会 400
 

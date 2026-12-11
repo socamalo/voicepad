@@ -1058,8 +1058,9 @@ impl VoiceApp {
         let now = ui.input(|i| i.time);
 
         // 正在修订的那一段里，刚改动过的字给一层淡出底色。
+        // 大文档不做这个动画：每 60ms 重排一次整篇文字会把界面拖死。
         let mut ranges: Vec<(usize, usize, f64)> = Vec::new();
-        if self.highlight {
+        if self.highlight && self.doc.text.len() < 60_000 {
             if let Some(seg) = &self.doc.seg {
                 let offset = self.doc.text.get(..seg.start).map(|h| h.chars().count()).unwrap_or(0);
                 for c in &seg.changes {
@@ -1525,16 +1526,20 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// 模型修订过 / 人事后改过的字，各给一层底色。
+/// 标记已按起点排好序，用二分找，不然每帧每个字都扫一遍全部标记，文档一大界面就卡死。
 fn mark_color(marks: &[(usize, usize, MarkKind)], idx: usize) -> Option<Color32> {
-    for (start, end, kind) in marks {
-        if idx >= *start && idx < *end {
-            return Some(match kind {
-                MarkKind::Llm => Color32::from_rgba_unmultiplied(110, 160, 235, 55),
-                MarkKind::Human => Color32::from_rgba_unmultiplied(240, 190, 70, 80),
-            });
-        }
+    let pos = marks.partition_point(|(start, _, _)| *start <= idx);
+    if pos == 0 {
+        return None;
     }
-    None
+    let (_, end, kind) = marks[pos - 1];
+    if idx >= end {
+        return None;
+    }
+    Some(match kind {
+        MarkKind::Llm => Color32::from_rgba_unmultiplied(110, 160, 235, 55),
+        MarkKind::Human => Color32::from_rgba_unmultiplied(240, 190, 70, 80),
+    })
 }
 
 fn change_color(ranges: &[(usize, usize, f64)], idx: usize, now: f64) -> Option<Color32> {    let mut alpha = 0.0f32;
