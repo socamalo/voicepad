@@ -89,6 +89,7 @@ target\release\voicepad.exe
 | `--check-config` | 检查配置文件并打印实际请求地址 |
 | `--devices` | 列出麦克风并试开一次 |
 | `--transcribe-file <wav>` | 无界面跑一遍识别 + 修订，用来验证密钥与网络 |
+| `--probe-llm "<文字>"` | 只测修订：打印首字延迟、总耗时、输出字数与结果 |
 | `--bench` | 排版性能基准 |
 | `--bench-asr <wav>` | 本机识别延迟基准（首字延迟、实时率、每帧最坏耗时） |
 
