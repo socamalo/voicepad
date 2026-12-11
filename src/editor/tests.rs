@@ -94,3 +94,47 @@ fn settle_keeps_current_text() {
     assert_eq!(doc.text, "还没说完");
     assert!(doc.seg.is_none());
 }
+
+#[test]
+fn shift_segment_keeps_streaming_alive_after_edit_before_it() {
+    let mut doc = Document::new();
+    doc.asr_append(1, "前文", 0, true);
+    doc.finish(1, "前文", 2, true);
+    doc.asr_append(2, "你好", 3, true);
+    assert_eq!(doc.text, "前文\n你好");
+
+    // 用户在段前（文档最前面）用输入法打了两个汉字
+    doc.text.insert_str(0, "标题");
+    doc.shift_segment("标题".len() as isize);
+
+    let (changed, _) = doc.set_segment_text(2, "你好世界", 0, true);
+    assert!(changed);
+    assert_eq!(doc.text, "标题前文\n你好世界");
+}
+
+#[test]
+fn segment_start_mid_character_does_not_panic() {
+    let mut doc = Document::new();
+    doc.asr_append(1, "前文", 0, true);
+    doc.finish(1, "前文", 2, true);
+    doc.asr_append(2, "你好", 3, true);
+    let start = doc.seg.as_ref().unwrap().start;
+    assert_eq!(start, 7, "「前文\\n」6 字节 + 段落换行后应为 7");
+
+    // 模拟用户直接改字符串（输入法合成、撤销等），段起点落到「文」字中间
+    doc.text.insert_str(0, "ab");
+    assert!(!doc.text.is_char_boundary(start));
+
+    // 任何后续流式/修订操作都不能 panic
+    let _ = doc.set_segment_text(2, "你好世界", 0, true);
+    let _ = doc.tick(0.0, 0, true);
+    let _ = doc.finish(2, "你好世界", 0, true);
+}
+
+#[test]
+fn shift_segment_never_goes_negative() {
+    let mut doc = Document::new();
+    doc.asr_append(1, "abc", 0, true);
+    doc.shift_segment(-100);
+    assert_eq!(doc.seg.as_ref().unwrap().start, 0);
+}

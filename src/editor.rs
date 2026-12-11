@@ -54,7 +54,7 @@ impl Document {
         if delta.is_empty() {
             return (false, cursor);
         }
-
+        self.reanchor();
         if self.seg.as_ref().map(|s| s.id) != Some(id) {
             let mut sep_at = None;
             if !self.text.is_empty() && !self.text.ends_with('\n') && !SEPARATOR.is_empty() {
@@ -102,6 +102,7 @@ impl Document {
         cursor: usize,
         follow: bool,
     ) -> (bool, usize) {
+        self.reanchor();
         if self.seg.as_ref().map(|s| s.id) != Some(id) {
             let mut sep_at = None;
             if !self.text.is_empty() && !self.text.ends_with('\n') && !SEPARATOR.is_empty() {
@@ -156,6 +157,7 @@ impl Document {
 
     /// 这一段说完了，进入修订阶段。
     pub fn begin_revision(&mut self, id: u64, raw: &str) -> bool {
+        self.reanchor();
         let Some(seg) = self.seg.as_mut() else {
             return false;
         };
@@ -184,6 +186,7 @@ impl Document {
 
     /// 定稿：把这一段改成最终文本。`cur` 为空表示这段只是解释上一段的错词。
     pub fn finish(&mut self, id: u64, cur: &str, cursor: usize, follow: bool) -> (bool, usize) {
+        self.reanchor();
         let Some(seg) = self.seg.take() else {
             return (false, cursor);
         };
@@ -230,8 +233,30 @@ impl Document {
         self.seg = None;
     }
 
+    /// 用户在段前插入/删除了文字：把段的起点跟着挪，流式才继续对得上位置。
+    pub fn shift_segment(&mut self, delta: isize) {
+        if let Some(seg) = self.seg.as_mut() {
+            let shifted = seg.start as isize + delta;
+            seg.start = shifted.max(0) as usize;
+        }
+        self.reanchor();
+    }
+
+    /// 兜底：段起点必须在字符边界内。用户在段内编辑、或者外部直接改了正文，
+    /// 都可能让它落到半个汉字中间，那时任何切片都会 panic。
+    fn reanchor(&mut self) {
+        if let Some(seg) = self.seg.as_mut() {
+            let mut s = seg.start.min(self.text.len());
+            while s > 0 && !self.text.is_char_boundary(s) {
+                s -= 1;
+            }
+            seg.start = s;
+        }
+    }
+
     /// 每帧推进逐字变形，返回是否有变化和新的光标位置。
     pub fn tick(&mut self, now: f64, cursor: usize, follow: bool) -> (bool, usize) {
+        self.reanchor();
         let Some(seg) = self.seg.as_mut() else {
             return (false, cursor);
         };
@@ -264,6 +289,7 @@ impl Document {
 
     /// 修订时可能顺带改上一段：只在用户没动过它时替换。
     pub fn replace_prev_paragraph(&mut self, old: &str, new: &str) -> bool {
+        self.reanchor();
         let start = self.seg.as_ref().map(|s| s.start).unwrap_or(self.text.len());
         let head_full = &self.text[..start];
         let (head, sep) = match head_full.strip_suffix('\n') {
@@ -292,10 +318,7 @@ impl Document {
 
     /// 流式段之前的最后一段（送 LLM 的「上一段」）。
     pub fn prev_paragraph(&self) -> String {
-        let head = match &self.seg {
-            Some(seg) => &self.text[..seg.start],
-            None => &self.text,
-        };
+        let head = &self.text[..self.safe_start()];
         let head = head.strip_suffix('\n').unwrap_or(head);
         head.rsplit_once('\n')
             .map(|(_, p)| p.to_owned())
@@ -304,10 +327,20 @@ impl Document {
 
     /// 流式段之前的正文（送 LLM 的「前文」）。
     pub fn head_text(&self) -> &str {
-        match &self.seg {
-            Some(seg) => &self.text[..seg.start],
-            None => &self.text,
+        &self.text[..self.safe_start()]
+    }
+
+    /// 段起点的安全版本：落在半个汉字中间时往回退到边界（只读路径用）。
+    fn safe_start(&self) -> usize {
+        let mut s = match &self.seg {
+            Some(seg) => seg.start,
+            None => self.text.len(),
         }
+        .min(self.text.len());
+        while s > 0 && !self.text.is_char_boundary(s) {
+            s -= 1;
+        }
+        s
     }
 
     pub fn char_count(&self) -> usize {
@@ -325,7 +358,11 @@ impl Document {
 
 impl Segment {
     fn display_equals_target(&self, text: &str) -> bool {
-        text[self.start..] == self.target
+        let mut s = self.start.min(text.len());
+        while s > 0 && !text.is_char_boundary(s) {
+            s -= 1;
+        }
+        text[s..] == self.target
     }
 }
 

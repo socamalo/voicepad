@@ -20,6 +20,7 @@ use crate::config;
 use crate::config::{Backend, Resolved, Settings, SherpaConfig};
 use crate::defaults::*;
 use crate::editor::Document;
+use crate::logging;
 use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
 
 #[derive(Default)]
@@ -143,6 +144,17 @@ impl VoiceApp {
         let devices = capture::list_devices();
         let device = capture::default_device_name().or_else(|| devices.first().cloned());
         let silence_ms = Arc::new(AtomicU32::new((settings.silence_commit_s * 1000.0) as u32));
+        logging::info(format!(
+            "配置：识别 {:?}{}，修订 {} {}",
+            cfg.backend,
+            cfg.sherpa
+                .as_ref()
+                .map(|s| format!(" / {}（{} 线程）", s.model, s.num_threads))
+                .unwrap_or_default(),
+            cfg.llm.url,
+            cfg.llm.model
+        ));
+        logging::info(format!("输入设备 {} 个，当前 {:?}", devices.len(), device));
 
         let mut app = Self {
             settings,
@@ -297,8 +309,9 @@ impl VoiceApp {
         let _ = std::fs::write(&self.session_path, session.to_string());
 
         if let Some(path) = self.file.clone() {
-            if self.write_file(&path).is_ok() {
-                self.dirty = false;
+            match self.write_file(&path) {
+                Ok(()) => self.dirty = false,
+                Err(e) => logging::warn(format!("自动保存失败 {}：{e}", path.display())),
             }
         }
         self.last_autosave = Instant::now();
@@ -401,11 +414,16 @@ impl VoiceApp {
                 self.muted = false;
                 self.status = "监听中".to_owned();
                 self.error.clear();
+                logging::info(format!(
+                    "麦克风启动：{}",
+                    self.device.as_deref().unwrap_or("默认")
+                ));
             }
             Err(e) => {
                 self.muted = true;
                 self.status = "已静音".to_owned();
                 self.error = format!("麦克风启动失败：{e:#}");
+                logging::error(format!("麦克风启动失败：{e:#}"));
             }
         }
         self.ctx.request_repaint();
@@ -440,6 +458,7 @@ impl VoiceApp {
     fn apply(&mut self, ev: UiEvent) {
         match ev {
             UiEvent::Started { seg } => {
+                logging::info(format!("开段 {seg}"));
                 self.max_seg = self.max_seg.max(seg);
                 if seg >= self.min_seg {
                     self.status = "识别中".to_owned();
@@ -490,6 +509,10 @@ impl VoiceApp {
                     return;
                 }
                 self.doc.begin_revision(seg, &raw);
+                logging::info(format!(
+                    "段 {seg} 定稿，{} 字，送去修订",
+                    raw.chars().count()
+                ));
                 self.revision_queue.push_back(Pending { seg, raw });
                 self.status = "修订中".to_owned();
                 self.pump_revision();
@@ -522,8 +545,13 @@ impl VoiceApp {
                     self.dirty = true;
                     self.autosave();
                     self.status = "监听中".to_owned();
+                    logging::info(format!(
+                        "段 {seg} 修订完成：{} 字，截断={truncated}",
+                        cur.chars().count()
+                    ));
                     if truncated {
                         self.error = "修订未完成，已保留原文".to_owned();
+                        logging::warn(format!("段 {seg} 修订被截断，保留原文"));
                     }
                 }
                 self.revision_busy = false;
@@ -532,6 +560,7 @@ impl VoiceApp {
             UiEvent::FirstTokenAsr { ms } => self.latency_asr = Some(ms),
             UiEvent::FirstTokenLlm { ms } => self.latency_llm = Some(ms),
             UiEvent::Error { msg } => {
+                logging::error(format!("管线错误：{msg}"));
                 // 限流是瞬时的，放状态栏提示，不当作致命错误。
                 if msg.contains("限流") {
                     self.status = msg;
@@ -1023,7 +1052,7 @@ impl VoiceApp {
         let mut ranges: Vec<(usize, usize, f64)> = Vec::new();
         if self.highlight {
             if let Some(seg) = &self.doc.seg {
-                let offset = self.doc.text[..seg.start].chars().count();
+                let offset = self.doc.text.get(..seg.start).map(|h| h.chars().count()).unwrap_or(0);
                 for c in &seg.changes {
                     ranges.push((offset + c.start, offset + c.end, c.at));
                 }
@@ -1103,6 +1132,14 @@ impl VoiceApp {
             galley
         };
 
+        let text_len_before = self.doc.text.len();
+        let seg_start_chars = self
+            .doc
+            .seg
+            .as_ref()
+            .and_then(|s| self.doc.text.get(..s.start))
+            .map(|h| h.chars().count());
+
         let output = egui::TextEdit::multiline(&mut self.doc.text)
             .id(self.editor_id)
             .frame(egui::Frame::NONE)
@@ -1112,7 +1149,8 @@ impl VoiceApp {
             .layouter(&mut layouter)
             .show(ui);
 
-        if output.response.response.changed() {
+        let edited = output.response.response.changed();
+        if edited {
             self.dirty = true;
         }
         self.rows = output.galley.rows.len().max(1);
@@ -1128,7 +1166,35 @@ impl VoiceApp {
                     .map(|r| r.primary.index.0)
             })
             .unwrap_or(0);
+        if edited {
+            self.after_user_edit(idx, text_len_before, seg_start_chars);
+        }
         self.cursor = line_col(&self.doc.text, idx);
+    }
+
+    /// 用户手动改正文。段前插入就把段起点跟着挪，流式还能继续；改到段内就这一段交还用户，
+    /// 停止流式覆盖和修订，避免把用户改的字又改回去，也避免段起点落到半个汉字中间。
+    fn after_user_edit(&mut self, cursor_chars: usize, before_len: usize, seg_start_chars: Option<usize>) {
+        let Some(start_chars) = seg_start_chars else {
+            return;
+        };
+        let delta = self.doc.text.len() as isize - before_len as isize;
+        if delta == 0 {
+            return;
+        }
+        if cursor_chars <= start_chars {
+            self.doc.shift_segment(delta);
+            logging::info(format!(
+                "手动编辑：段前改动 {delta:+} 字节，段起点后移，流式继续"
+            ));
+        } else {
+            let start = self.doc.seg.as_ref().map(|s| s.start).unwrap_or(0);
+            self.drop_pending();
+            self.status = "这一段交给你编辑".to_owned();
+            logging::info(format!(
+                "手动编辑：段内改动 {delta:+} 字节（段起点 {start}），停止覆盖与修订"
+            ));
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {

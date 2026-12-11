@@ -10,6 +10,7 @@ mod defaults;
 mod editor;
 mod llm;
 mod local_asr;
+mod logging;
 mod pipeline;
 mod prompt;
 mod smoke;
@@ -29,8 +30,15 @@ enum Mode {
 }
 
 fn main() {
+    logging::init();
+    logging::info(format!(
+        "启动 voicepad {}（{}，{}）",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
     if let Err(e) = run() {
-        eprintln!("{e:#}");
+        logging::error(format!("{e:#}"));
         std::process::exit(1);
     }
 }
