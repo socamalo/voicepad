@@ -25,7 +25,11 @@ pub const MAX_SEGMENT_S: f32 = 45.0;
 /// 段尾保留的静音长度，避免吞掉尾音。
 pub const TAIL_PAD_MS: u32 = 250;
 /// 送给 LLM 的前文字数。
-pub const CONTEXT_CHARS: usize = 2000;
+///
+/// 前文每段都要重新算一遍（内容每段都变，缓存用不上），纯 CPU 上 1.5b 的
+/// 提示词处理约 100–140 token/s，2000 字前文 ≈ 1300 token ≈ 13 秒首字。
+/// 只要够判断指代和专有名词就够，200 字折合 ≈ 1.5–2 秒首字。
+pub const CONTEXT_CHARS: usize = 200;
 /// 上一段最多送审字数。
 pub const PREV_MAX_CHARS: usize = 2000;
 /// 段与段之间的分隔。
