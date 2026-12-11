@@ -9,6 +9,26 @@ use crate::defaults::{CHANGE_FADE_S, SEPARATOR};
 pub struct Document {
     pub text: String,
     pub seg: Option<Segment>,
+    /// 正文里哪些字是大模型改的、哪些是人事后改的，按字符下标记。
+    pub marks: Vec<Mark>,
+}
+
+/// 一段文字的来历，用来给正文上色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    /// 大模型修订出来的。
+    Llm,
+    /// 用户自己改的。
+    Human,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Mark {
+    /// 起始字符下标（含）。
+    pub start: usize,
+    /// 结束字符下标（不含）。
+    pub end: usize,
+    pub kind: MarkKind,
 }
 
 #[derive(Debug)]
@@ -46,7 +66,72 @@ impl Document {
         Self {
             text: String::new(),
             seg: None,
+            marks: Vec::new(),
         }
+    }
+
+    /// 正文里每种来历的字符区间，给界面上色用。
+    pub fn mark_ranges(&self) -> Vec<(usize, usize, MarkKind)> {
+        self.marks.iter().map(|m| (m.start, m.end, m.kind)).collect()
+    }
+
+    /// 用户手动改了一段：裁掉被改动范围里的旧标记，后面的标记跟着平移，
+    /// 再把新打的字标成「人改的」。`at` 是改动开始的字符下标，`delta` 是字符数变化（删字为负）。
+    pub fn note_human_edit(&mut self, at: usize, delta: isize) {
+        let removed_end = if delta < 0 { at + (-delta) as usize } else { at };
+        self.clear_marks(at, removed_end);
+
+        if delta != 0 {
+            for m in self.marks.iter_mut() {
+                if m.start >= removed_end {
+                    m.start = (m.start as isize + delta).max(0) as usize;
+                    m.end = (m.end as isize + delta).max(0) as usize;
+                }
+            }
+        }
+
+        if delta > 0 {
+            self.marks.push(Mark {
+                start: at,
+                end: at + delta as usize,
+                kind: MarkKind::Human,
+            });
+        }
+        self.normalize_marks();
+    }
+
+    /// 把 [start, end) 范围内的标记裁掉。
+    fn clear_marks(&mut self, start: usize, end: usize) {
+        let mut out = Vec::with_capacity(self.marks.len() + 2);
+        for m in self.marks.drain(..) {
+            if m.end <= start || m.start >= end {
+                out.push(m);
+                continue;
+            }
+            if m.start < start {
+                out.push(Mark { end: start, ..m });
+            }
+            if m.end > end {
+                out.push(Mark { start: end, ..m });
+            }
+        }
+        self.marks = out;
+    }
+
+    /// 排序、合并相邻同类，丢掉空段。
+    fn normalize_marks(&mut self) {
+        self.marks.retain(|m| m.end > m.start);
+        self.marks.sort_by_key(|m| m.start);
+        let mut out: Vec<Mark> = Vec::with_capacity(self.marks.len());
+        for m in self.marks.drain(..) {
+            match out.last_mut() {
+                Some(last) if last.kind == m.kind && last.end >= m.start => {
+                    last.end = last.end.max(m.end);
+                }
+                _ => out.push(m),
+            }
+        }
+        self.marks = out;
     }
 
     /// 识别到新文字：直接追加到正文。`follow` 为 true 时光标跟到文末。
@@ -73,16 +158,25 @@ impl Document {
             });
         }
 
-        let seg = self.seg.as_mut().expect("segment exists");
-        seg.cursor_at_end = follow;
-        let start_chars = self.text[..seg.start].chars().count();
-        let before_chars = self.text[seg.start..].chars().count();
+        let seg_start = match self.seg.as_mut() {
+            Some(seg) => {
+                seg.cursor_at_end = follow;
+                seg.start
+            }
+            None => return (false, cursor),
+        };
+        let start_chars = self.text[..seg_start].chars().count();
+        let before_chars = self.text[seg_start..].chars().count();
 
         self.text.push_str(delta);
+        // 正在说的这一段不算任何来历，旧标记作废。
+        self.clear_marks(start_chars, usize::MAX);
 
-        let display = self.text[seg.start..].to_owned();
-        seg.target = display;
-        let after_chars = self.text[seg.start..].chars().count();
+        let display = self.text[seg_start..].to_owned();
+        if let Some(seg) = self.seg.as_mut() {
+            seg.target = display;
+        }
+        let after_chars = self.text[seg_start..].chars().count();
 
         let cursor = if follow {
             start_chars + after_chars
@@ -131,16 +225,21 @@ impl Document {
 
         let seg = self.seg.as_mut().expect("segment exists");
         seg.cursor_at_end = follow;
-        if self.text[seg.start..] == *text {
+        let seg_start = seg.start;
+        if self.text[seg_start..] == *text {
             return (false, cursor);
         }
 
-        let start_chars = self.text[..seg.start].chars().count();
-        let before_chars = self.text[seg.start..].chars().count();
-        self.text.truncate(seg.start);
+        let start_chars = self.text[..seg_start].chars().count();
+        let before_chars = self.text[seg_start..].chars().count();
+        self.text.truncate(seg_start);
         self.text.push_str(text);
-        seg.target = text.to_owned();
-        seg.changes.clear();
+        // 这一段是识别结果，同位置的旧颜色标记作废。
+        self.clear_marks(start_chars, usize::MAX);
+        if let Some(seg) = self.seg.as_mut() {
+            seg.target = text.to_owned();
+            seg.changes.clear();
+        }
         let after_chars = text.chars().count();
 
         let cursor = if follow {
@@ -215,6 +314,17 @@ impl Document {
 
         let start_chars = start_chars.saturating_sub(usize::from(removed_newline));
         let after_chars = self.text[seg_start.min(self.text.len())..].chars().count();
+
+        // 这段换成了大模型修订的文本：整段标成「模型改的」，旧的标记作废。
+        self.clear_marks(start_chars, usize::MAX);
+        if !cur.trim().is_empty() && after_chars > 0 {
+            self.marks.push(Mark {
+                start: start_chars,
+                end: start_chars + after_chars,
+                kind: MarkKind::Llm,
+            });
+            self.normalize_marks();
+        }
 
         let cursor = if follow {
             start_chars + after_chars
@@ -314,6 +424,13 @@ impl Document {
             seg.start = (seg.start as isize + delta).max(0) as usize;
         }
         true
+    }
+
+    /// 当前正在说的这一段（含用户已手动改过的部分）。没有流式段时返回 None。
+    pub fn segment_text(&self) -> Option<String> {
+        self.seg.as_ref()?;
+        let start = self.safe_start();
+        Some(self.text[start..].to_owned())
     }
 
     /// 流式段之前的最后一段（送 LLM 的「上一段」）。

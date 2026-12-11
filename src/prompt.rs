@@ -71,6 +71,24 @@ pub const SYSTEM: &str = r#"你是一名语音转写文本的修订助手。用�
 中午吃饭就是八合里。
 </上一段>"#;
 
+/// 本机小模型用的短提示词：只要正文，不要标签。
+/// 提示词越长，纯 CPU 上首个字的等待越久（整段提示词都要先算一遍）。
+pub const SYSTEM_COMPACT: &str = r#"把语音识别文字整理成书面文字：
+- 删掉语气词和口头禅（呃、啊、那个、就是说）和无意的重复，改口只留最后的说法。
+- 补标点、接顺碎句，不改原意，不新增信息。
+- 英文按标准写法还原：O喷AI、open ai→OpenAI，rtt→RTT。
+- 「X 是……的 X」是在解释某个字怎么写：删掉解释，只留那个词。
+只输出整理后的正文，不要标签，不要解释，不要任何前缀。"#;
+
+/// 短提示词 + 用户追加的风格指示。
+pub fn system_prompt_compact(extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return SYSTEM_COMPACT.to_owned();
+    }
+    format!("{SYSTEM_COMPACT}\n\n额外要求：\n{extra}")
+}
+
 /// 用户追加的风格指示。
 pub fn system_prompt(extra: &str) -> String {
     let extra = extra.trim();
@@ -102,9 +120,48 @@ pub fn extract_block(text: &str, tag: &str) -> Option<String> {
     Some(rest[..end].trim().to_owned())
 }
 
-/// 剥掉围栏、首尾引号和常见前缀。
+/// 剥掉围栏、标签行、首尾引号和常见前缀。
+///
+/// 模型（尤其是本机小模型）经常不按格式输出：要么把「修订后的本段：」当标题写在开头，
+/// 要么在正文后面又补一个完整的上一段块。这些都不能进正文，否则文档里会混进标签。
 pub fn sanitize(text: &str) -> String {
     let mut t = text.trim().to_owned();
+
+    // 后面跟着「上一段」块时，正文到那里就结束。
+    for marker in ["<上一段>", "【上一段】", "</本段>", "【/本段】"] {
+        if let Some(pos) = t.find(marker) {
+            t.truncate(pos);
+        }
+    }
+
+    // 行级的标签：整行只有标签/标题就删掉，正文里的正常用词不受影响。
+    let labels = [
+        "<本段>",
+        "</本段>",
+        "【本段】",
+        "【/本段】",
+        "<上一段>",
+        "</上一段>",
+        "【上一段】",
+        "【/上一段】",
+        "修订后的本段：",
+        "修订后的本段:",
+        "修订后的上一段：",
+        "修订后的上一段:",
+        "修订后：",
+        "修订后:",
+        "输出：",
+        "输出:",
+        "结果：",
+        "结果:",
+        "本段：",
+        "本段:",
+    ];
+    let kept: Vec<&str> = t
+        .lines()
+        .filter(|line| !labels.contains(&line.trim()))
+        .collect();
+    t = kept.join("\n").trim().to_owned();
 
     // 代码块围栏
     if t.starts_with("```") {
@@ -114,6 +171,11 @@ pub fn sanitize(text: &str) -> String {
         if let Some(pos) = t.rfind("```") {
             t.truncate(pos);
         }
+    }
+
+    // 行内残留的标签（例如「正文 <本段>」）
+    for label in ["<本段>", "</本段>", "【本段】", "【/本段】"] {
+        t = t.replace(label, "");
     }
 
     // 常见前缀

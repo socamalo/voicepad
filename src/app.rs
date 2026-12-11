@@ -19,7 +19,7 @@ use crate::audio::capture::{self, AudioSession};
 use crate::config;
 use crate::config::{Backend, Resolved, Settings, SherpaConfig};
 use crate::defaults::*;
-use crate::editor::Document;
+use crate::editor::{Document, MarkKind};
 use crate::logging;
 use crate::pipeline::{self, AsrJob, LlmJob, UiEvent};
 
@@ -127,6 +127,7 @@ impl VoiceApp {
             cfg.llm.clone(),
             cfg.system_prompt_extra.clone(),
             cfg.reasoning_effort.clone(),
+            cfg.compact,
             ui_tx.clone(),
             llm_rx,
             cc.egui_ctx.clone(),
@@ -515,6 +516,13 @@ impl VoiceApp {
                 ));
                 self.revision_queue.push_back(Pending { seg, raw });
                 self.status = "修订中".to_owned();
+                // 说个不停时修订会积压，积压就等于越来越慢；排队太长就丢掉最老的，
+                // 那些段落保留识别原文，用户可以再手动改。
+                while self.revision_queue.len() > 3 {
+                    if let Some(old) = self.revision_queue.pop_front() {
+                        logging::warn(format!("修订积压，跳过段 {}", old.seg));
+                    }
+                }
                 self.pump_revision();
             }
             UiEvent::RevisionTarget { seg, target } => {
@@ -596,7 +604,8 @@ impl VoiceApp {
 
         let job = LlmJob {
             seg: pending.seg,
-            raw: pending.raw,
+            // 用正文里此刻的文字（可能被用户改过），而不是当时识别出的原文。
+            raw: self.doc.segment_text().unwrap_or(pending.raw),
             context,
             prev: prev_for_request,
         };
@@ -1060,6 +1069,13 @@ impl VoiceApp {
         }
         let fading = !ranges.is_empty();
         let fade_bucket = (now / 0.06) as u64;
+
+        // 来历底色：模型改过的字淡蓝，人事后改过的字淡黄。
+        let marks = self.doc.mark_ranges();
+        let mark_sig = marks.iter().fold(0u64, |acc, (s, e, kind)| {
+            acc.wrapping_mul(31)
+                .wrapping_add(*s as u64 * 7 + *e as u64 * 13 + *kind as u64)
+        });
         let cache = &mut self.layout;
 
         let mut layouter = |ui: &egui::Ui, buffer: &dyn TextBuffer, wrap: f32| -> Arc<egui::Galley> {
@@ -1068,7 +1084,7 @@ impl VoiceApp {
                 fnv(body.as_bytes()),
                 wrap.to_bits(),
                 font_size.to_bits(),
-                if fading { fade_bucket } else { 0 },
+                if fading { fade_bucket } else { 0 } ^ mark_sig.rotate_left(17),
             );
             if cache.key == Some(key) {
                 if let Some(g) = &cache.galley {
@@ -1079,7 +1095,7 @@ impl VoiceApp {
             let mut job = LayoutJob::default();
             job.wrap.max_width = wrap;
 
-            if ranges.is_empty() {
+            if ranges.is_empty() && marks.is_empty() {
                 job.append(
                     body,
                     0.0,
@@ -1093,7 +1109,7 @@ impl VoiceApp {
                 let mut run = String::new();
                 let mut run_bg: Option<Color32> = None;
                 for (i, ch) in body.chars().enumerate() {
-                    let bg = change_color(&ranges, i, now);
+                    let bg = change_color(&ranges, i, now).or_else(|| mark_color(&marks, i));
                     if bg != run_bg {
                         if !run.is_empty() {
                             job.append(
@@ -1133,6 +1149,7 @@ impl VoiceApp {
         };
 
         let text_len_before = self.doc.text.len();
+        let chars_before = self.doc.char_count();
         let seg_start_chars = self
             .doc
             .seg
@@ -1167,14 +1184,31 @@ impl VoiceApp {
             })
             .unwrap_or(0);
         if edited {
-            self.after_user_edit(idx, text_len_before, seg_start_chars);
+            self.after_user_edit(idx, text_len_before, chars_before, seg_start_chars);
         }
         self.cursor = line_col(&self.doc.text, idx);
     }
 
     /// 用户手动改正文。段前插入就把段起点跟着挪，流式还能继续；改到段内就这一段交还用户，
     /// 停止流式覆盖和修订，避免把用户改的字又改回去，也避免段起点落到半个汉字中间。
-    fn after_user_edit(&mut self, cursor_chars: usize, before_len: usize, seg_start_chars: Option<usize>) {
+    fn after_user_edit(
+        &mut self,
+        cursor_chars: usize,
+        before_len: usize,
+        chars_before: usize,
+        seg_start_chars: Option<usize>,
+    ) {
+        // 不管有没有正在说的段，都先把这段改动记成「人改的」，界面上带底色。
+        let delta_chars = self.doc.char_count() as isize - chars_before as isize;
+        if delta_chars != 0 {
+            let at = if delta_chars > 0 {
+                cursor_chars.saturating_sub(delta_chars as usize)
+            } else {
+                cursor_chars
+            };
+            self.doc.note_human_edit(at, delta_chars);
+        }
+
         let Some(start_chars) = seg_start_chars else {
             return;
         };
@@ -1490,8 +1524,20 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-fn change_color(ranges: &[(usize, usize, f64)], idx: usize, now: f64) -> Option<Color32> {
-    let mut alpha = 0.0f32;
+/// 模型修订过 / 人事后改过的字，各给一层底色。
+fn mark_color(marks: &[(usize, usize, MarkKind)], idx: usize) -> Option<Color32> {
+    for (start, end, kind) in marks {
+        if idx >= *start && idx < *end {
+            return Some(match kind {
+                MarkKind::Llm => Color32::from_rgba_unmultiplied(110, 160, 235, 55),
+                MarkKind::Human => Color32::from_rgba_unmultiplied(240, 190, 70, 80),
+            });
+        }
+    }
+    None
+}
+
+fn change_color(ranges: &[(usize, usize, f64)], idx: usize, now: f64) -> Option<Color32> {    let mut alpha = 0.0f32;
     for (start, end, at) in ranges {
         if idx >= *start && idx < *end {
             let age = (now - at) as f32;

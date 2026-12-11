@@ -36,6 +36,9 @@ api_key  = "ollama"
 model    = "qwen2.5:1.5b"
 # 小模型不认这个参数，留空就不发送；MiniMax 那类支持 thinking 的模型填 "low"
 reasoning_effort = ""
+# 短提示词模式：只输出正文、不要标签，提示词短一半多，首字更快；
+# 代价是小模型的修订质量会掉一档。本机实测长提示词首字 0.5–0.7 秒，够用，所以默认关。
+compact = false
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
 system_prompt_extra = ""
 

@@ -73,6 +73,9 @@ pub struct LlmSection {
     /// 本机 Ollama 的小模型不认这个参数，留空即不发送。
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    /// 用短提示词、只输出正文：本机小模型专用，提示词越短首字越快。
+    #[serde(default)]
+    pub compact: bool,
     #[serde(default)]
     pub system_prompt_extra: String,
 }
@@ -91,6 +94,7 @@ pub struct Resolved {
     pub system_prompt_extra: String,
     /// None 表示不发这个字段（本机小模型不认）。
     pub reasoning_effort: Option<String>,
+    pub compact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -275,6 +279,7 @@ impl Config {
                 let e = self.llm.reasoning_effort.trim();
                 if e.is_empty() { None } else { Some(e.to_owned()) }
             },
+            compact: self.llm.compact,
         })
     }
 }
@@ -420,6 +425,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                compact: false,
             },
         };
         assert_eq!(cfg.validate().len(), 1);
@@ -450,6 +456,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                compact: false,
             },
         };
         let errs = cfg.validate();
@@ -482,6 +489,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                compact: false,
             },
         };
         let errs = cfg.validate();

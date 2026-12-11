@@ -17,6 +17,7 @@ pub struct LlmClient {
     model: String,
     system: String,
     reasoning_effort: Option<String>,
+    compact: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +31,12 @@ pub struct ReviseOutcome {
 }
 
 impl LlmClient {
-    pub fn new(cfg: &ResolvedEndpoint, extra: &str, reasoning_effort: Option<String>) -> Self {
+    pub fn new(
+        cfg: &ResolvedEndpoint,
+        extra: &str,
+        reasoning_effort: Option<String>,
+        compact: bool,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(90))
@@ -42,8 +48,47 @@ impl LlmClient {
             url: cfg.url.clone(),
             api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
-            system: prompt::system_prompt(extra),
+            system: if compact {
+                prompt::system_prompt_compact(extra)
+            } else {
+                prompt::system_prompt(extra)
+            },
             reasoning_effort,
+            compact,
+        }
+    }
+
+    /// 预热：发一个最短的请求，把模型读进内存。Ollama 冷启动要几十秒，
+    /// 不做这一步，第一句话的首字就要等这么久。
+    pub async fn warmup(&self) -> Option<u64> {
+        let started = std::time::Instant::now();
+        let body = serde_json::json!({
+            "model": self.model,
+            "stream": false,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "预热" }],
+        });
+        let res = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => {
+                let ms = started.elapsed().as_millis() as u64;
+                crate::logging::info(format!("修订模型预热完成：{ms} ms"));
+                Some(ms)
+            }
+            Ok(r) => {
+                crate::logging::warn(format!("修订模型预热返回 {}", r.status()));
+                None
+            }
+            Err(e) => {
+                crate::logging::warn(format!("修订模型预热失败：{e}"));
+                None
+            }
         }
     }
 
@@ -133,7 +178,7 @@ impl LlmClient {
             }
         }
 
-        Ok(finish(&raw, prev, cur, truncated))
+        Ok(finish(&raw, prev, cur, truncated, self.compact))
     }
 }
 
@@ -177,7 +222,13 @@ fn trim_partial_tag<'a>(body: &'a str, close: &str) -> &'a str {
     body
 }
 
-fn finish(raw: &str, prev_snapshot: &str, raw_asr: &str, truncated: bool) -> ReviseOutcome {
+fn finish(
+    raw: &str,
+    prev_snapshot: &str,
+    raw_asr: &str,
+    truncated: bool,
+    compact: bool,
+) -> ReviseOutcome {
     if truncated {
         return ReviseOutcome {
             cur: raw_asr.to_owned(),
@@ -186,13 +237,29 @@ fn finish(raw: &str, prev_snapshot: &str, raw_asr: &str, truncated: bool) -> Rev
         };
     }
 
-    let block_cur = prompt::extract_block(&normalize_tags(raw), "本段").map(|s| prompt::sanitize(&s));
-    let block_prev = prompt::extract_block(&normalize_tags(raw), "上一段").map(|s| prompt::sanitize(&s));
+    // 短提示词模式：模型直接给正文，没有标签可解析。
+    let (block_cur, block_prev) = if compact {
+        (None::<String>, None::<String>)
+    } else {
+        (
+            prompt::extract_block(&normalize_tags(raw), "本段").map(|s| prompt::sanitize(&s)),
+            prompt::extract_block(&normalize_tags(raw), "上一段").map(|s| prompt::sanitize(&s)),
+        )
+    };
 
     let cur = match block_cur {
         Some(c) => c,
         None => prompt::sanitize(raw),
     };
+
+    // 标签没清干净：宁可保留识别原文，也不把「修订后的本段：」这类东西写进正文。
+    if cur.contains("本段>") || cur.contains("上一段>") || cur.contains("修订后的本段") {
+        return ReviseOutcome {
+            cur: raw_asr.to_owned(),
+            prev_change: None,
+            truncated: false,
+        };
+    }
 
     let prev_change = match block_prev {
         Some(p) if p.trim() != prev_snapshot.trim() && !p.trim().is_empty() => Some(p),
@@ -272,6 +339,7 @@ mod tests {
             "旧文。",
             "raw",
             false,
+            false,
         );
         assert_eq!(out.cur, "你好。");
         assert_eq!(out.prev_change, None);
@@ -283,6 +351,7 @@ mod tests {
             "<本段>\n\n</本段>\n<上一段>\n中午吃饭就是八合里。\n</上一段>",
             "中午吃饭就是把合理。",
             "八是数字的八",
+            false,
             false,
         );
         assert_eq!(out.cur, "");
@@ -297,6 +366,7 @@ mod tests {
             "",
             raw,
             false,
+            false,
         );
         assert_eq!(out.cur, raw);
     }
@@ -304,7 +374,7 @@ mod tests {
     #[test]
     fn accepts_heavy_cleanup() {
         let raw = "中午吃饭就是把合理，八是数字的八，合是合作的何，里是公里的里";
-        let out = finish("<本段>\n中午吃饭就是八合里。\n</本段>", "", raw, false);
+        let out = finish("<本段>\n中午吃饭就是八合里。\n</本段>", "", raw, false, false);
         assert_eq!(out.cur, "中午吃饭就是八合里。");
     }
 }

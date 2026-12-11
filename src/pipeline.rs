@@ -149,14 +149,28 @@ pub fn spawn_llm(
     cfg: ResolvedEndpoint,
     extra: String,
     reasoning_effort: Option<String>,
+    compact: bool,
     ui_tx: Sender<UiEvent>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LlmJob>,
     ctx: egui::Context,
 ) {
     handle.spawn(async move {
-        let client = LlmClient::new(&cfg, &extra, reasoning_effort);
+        let client = LlmClient::new(&cfg, &extra, reasoning_effort, compact);
+        client.warmup().await;
 
-        while let Some(job) = rx.recv().await {
+        loop {
+            // 空闲超过 4 分钟就再打一次，别让 Ollama 把模型卸载掉。
+            let job = match tokio::time::timeout(std::time::Duration::from_secs(240), rx.recv())
+                .await
+            {
+                Ok(Some(job)) => job,
+                Ok(None) => break,
+                Err(_) => {
+                    client.warmup().await;
+                    continue;
+                }
+            };
+
             let started = Instant::now();
             let mut first = true;
             let res = client
