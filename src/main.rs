@@ -175,7 +175,14 @@ fn check_config(path: &Path) -> Result<()> {
             }
             config::Backend::Sherpa => {
                 if let Some(s) = &resolved.sherpa {
-                    println!("  识别  sherpa / {}（本机，{} 线程）", s.model, s.num_threads);
+                    let preset = resolved
+                        .sherpa_preset
+                        .clone()
+                        .unwrap_or_else(|| "（未用预置）".to_owned());
+                    println!(
+                        "  识别  sherpa / {}（本机，{} 线程，预置 {}）",
+                        s.model, s.num_threads, preset
+                    );
                     if s.model == "ctc" {
                         println!("  模型   {}", s.ctc_model);
                     } else {
@@ -186,6 +193,7 @@ fn check_config(path: &Path) -> Result<()> {
                         }
                     }
                     println!("  tokens   {}", s.tokens);
+                    println!("  收尾静音 {} ms", s.tail_pad_ms);
                 }
             }
         }

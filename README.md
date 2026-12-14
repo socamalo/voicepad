@@ -35,7 +35,8 @@ system_prompt_extra = ""
 
 | 环节 | 本机实际在跑 | 说明 |
 |---|---|---|
-| 识别 | `sherpa` / `ctc`，`C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 全本地，首字 20 ms、实时率 0.055，6 段实测 5 段和大模型结果完全一致 |
+| 识别 | `sherpa` / 预置 `zh`，`C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 全本地，首字 20 ms、实时率 0.055，6 段实测 5 段和大模型结果完全一致 |
+| 识别（中英混说） | `sherpa` / 预置 `zh-en`，`C:/models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05` | 英文认得出原样拼写，首字 44 ms、实时率 0.104 |
 | 修订 | `MiniMax-M3.1-Flash`（`https://api.minimax.cn/v1`） | 云端，一段话 2–3 秒，能把「八合里」这类逐字解释收回来 |
 
 识别全在本机，只有文字发去修订。本机 Ollama 试过：1.5b / 3b 在纯 CPU 上只能做标点和英文大小写，删语气词、还原术语都做不到（实测见下），所以修订放云端。
@@ -105,7 +106,7 @@ tokens  C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12
 
 换成这个配置的步骤：
 
-1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型。
+1. 从 https://github.com/k2-fsa/sherpa-onnx/releases 下载流式模型，解压到 `root` 下面。
 2. 在 `config.toml` 里改：
 
 ```toml
@@ -113,6 +114,17 @@ tokens  C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12
 backend = "sherpa"
 # 其余字段用不到，可以留着
 
+[sherpa]
+preset      = "zh"                # zh / zh-en
+root        = "C:/models"
+num_threads = 2
+```
+
+`preset` 选现成的模型，它会把模型族、模型目录、收尾静音一起定下来；
+下面手填的 `model` / `dir` 作废。想自己指定别的模型就不写 `preset`，
+直接给 `model` + `dir`：
+
+```toml
 [sherpa]
 model       = "ctc"               # ctc / zipformer / paraformer
 dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13"
@@ -124,13 +136,56 @@ num_threads = 2
 | `model` | 目录里的文件 | 说明 |
 |---|---|---|
 | `ctc` | `model*.onnx` 或 `ctc-*.onnx` + `tokens.txt` | 流式 Zipformer2 CTC，纯中文，最快 |
-| `zipformer` | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | 流式 Zipformer，纯中文 |
+| `zipformer` | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | 流式 Zipformer，纯中文或中英双语 |
 | `paraformer` | `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | 流式 Paraformer，可选中英双语或粤语+英语+方言 |
 
 有 int8 版本时优先用 int8。`voicepad --check-config` 会打印实际解析到的文件路径。
 
 本机识别走的是 sherpa-onnx 的 C API（DLL 由构建脚本自动放到 exe 旁边），
 不需要联网，也不消耗云端额度。
+
+### 两个预置
+
+| `preset` | 模型 | 认什么 | 首字 | 实时率 |
+|---|---|---|---|---|
+| `zh` | `zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 纯中文；英文按发音猜 | 24 ms | 0.066 |
+| `zh-en` | `x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05` | 中英混说；英文认原样拼写 | 44 ms | 0.104 |
+
+两个数字是同一台机器、同一批音频、交替跑 5 次取的中位数，可以直接比。
+`zh-en` 慢一倍多，但仍然比实时快近 10 倍。
+
+`zh-en` 的模型从 asr-models 发布页下，解压到 `root` 下面：
+
+```
+https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2
+```
+
+解压出来是个目录，名字要和上表一致（或改 `root` 指到别处）。
+
+改预置只要改 `preset` 一行，别的都不用动：
+
+```toml
+[sherpa]
+preset = "zh-en"      # 改成 zh-en 就是中英混说，改回 zh 就是纯中文
+```
+
+### 收尾静音
+
+一段说完后，程序要补一段静音再取最终文本：流式模型要凑够一个块
+才吐出最后几个字，补不够句尾会被吞掉。补多少跟模型的分块大小有关：
+
+| 模型 | 补多少 | 不够会怎样 |
+|---|---|---|
+| `zh`（160 ms 分块） | 500 ms | 够 |
+| `zh-en`（480 ms 分块） | 1200 ms | 不到 1000 ms 就吞掉句尾（实测 700 / 900 ms 都丢字，1000 ms 起正常） |
+
+预置已经带对了这个值。手动换模型时用 `tail_pad_ms` 调：
+
+```toml
+[sherpa]
+dir         = "C:/models/..."
+tail_pad_ms = 1200
+```
 
 ### 选哪个模型（纯中文 + 拿来给输入法做矫正）
 
@@ -171,13 +226,38 @@ num_threads = 2
 
 ### 纯中文模型认不出英文
 
-| 音频 | `small-ctc`（纯中文） | `paraformer`（中英双语） |
-|---|---|---|
-| 全英文 | `<unk> <unk> <unk>…` | `hello this is a test of the open ai a p i…` |
-| 中文后接英文 | `…全球金融动荡的表现<unk> <unk>…` | `…全球金融动荡的表现 hello this is a test of…` |
+纯中文模型的词表里一个英文字母都没有（`ctc-multi` 的 2002 个 token
+里拉丁字符只有两个占位符），英文全靠发音撞上汉字：
 
-纯中文模型用的是字节级 BPE，遇到不在词表里的英文就吐 `<unk>`。
-只要会中英混说，就得用双语模型。
+| 音频 | `ctc-multi`（纯中文） | `zh-en` 预置（中英双语） |
+|---|---|---|
+| 「昨天是 Monday…」 | 昨天是M的特的意零巴二只对F特T人是星期三 | 昨天是 **MONDAY** TODAY IS 礼拜二 **THE DAY AFTER TOMORROW** 是星期三 |
+| 「…ALWAYS ALWAYS 什么」 | 地种第二种叫呃与**OYSO斯**什么意思啊 | 这是第一种第二种叫呃与 **ALWAYS ALWAYS** 什么意思 |
+| 「…FREQUENTLY 频繁」 | 就是频凡的是静下来瑞的平凡的 | 就是平凡的啊不认识接下来 **FREQUENTLY** 频繁的 |
+| 「…YES 是一般现代时」 | 一只是个什么时代加了**夜思**是一般现代是了 | 第一句是个什么时态加了 **YES** 是一般现代时 |
+| 「我们用 OpenAI 的 API 测试 RTT」 | 我们用**O喷AI**的API测试RTT延迟大概两百毫秒 | 我们用 **OPENAI** 的 **API** 测试 **R T T** 延迟大概两百毫秒 |
+
+短词（API、RTT）靠发音能蒙对，蒙对了大模型再把大小写和拼写改回去；
+长词（MONDAY、FREQUENTLY）蒙出来的是一串汉字，大模型也救不回来——
+它只看到错字，没有原音可参考。
+
+`zh-en` 用的 X-ASR（https://github.com/Gilgamesh-J/X-ASR ）词表里有真英文，
+认出来就是原样拼写；英文大小写和空格由修订那步统一（`OPENAI` → `OpenAI`，
+`R T T` → `RTT`）。
+
+用 `small-ctc` 更快一点，但它是字节级 BPE（Byte-level Byte Pair Encoding，
+把词拆成字节再合并，词表小但覆盖任意字符），遇到词表外的字符就吐 `<unk>`，
+大模型完全没法还原：
+
+| 音频 | `small-ctc` | `ctc-multi` |
+|---|---|---|
+| 「这个人是 A」 | 这个人是 `<unk>` | 这个人是 A |
+| 「价格太高的原因」 | 价格太高了（原因丢了） | 价格太高的原因 |
+
+`zh-en` 也有 `160ms` / `480ms` / `960ms` / `1920ms` 四种分块和 `punct`（带标点）
+两个版本，都在 asr-models 发布页上。分块越小延迟越低但越慢，480 ms 是这台机器上
+速度与准确度的平衡点；`punct` 版会多给标点，但实测把 `API` 拆成 `A P I`、
+把 `RTT` 拆成 `R T`，所以默认用不带标点的那个。
 
 ### 粤语只有 trilingual 模型认得出
 
@@ -237,6 +317,8 @@ num_threads = 2
 - 编辑器基于 egui 的多行文本框，每次输入都会重排整篇文字。流式和空闲时不受文档大小影响（实测 50 万字仍 < 3 ms/帧），但大文档里打字会变慢：约 1 万字 7 ms/字，10 万字 76 ms/字。因此打开超过 2 MB 的文件会被拒绝，超过 100 KB 会提示「编辑可能变慢」。
 - 本机修订用 `qwen2.5:1.5b`，逐字解释那种「八是数字的八……」收不回成一个词（0.5b / 1.5b 各测 3 次全失败），这类修订要换云端大模型。
 - 修订首字延迟受模型与网络影响：本机 1.5b 常驻后每段 0.5–1.6 秒，云端 MiniMax 约 2–3 秒。
+- `zh` 预置认不出英文：长一点的英文词会变成一串同音汉字（MONDAY → M的特的意零巴二只对F特T人），改 `preset = "zh-en"` 才行。`zh-en` 的代价是实时率从 0.066 涨到 0.104、首字从 24 ms 涨到 44 ms。
+- `zh-en` 的英文大小写要靠修订那一步统一，识别出来是大写（`OPENAI`）。本机小模型改不了，要靠云端大模型。
 
 ## 日志与崩溃排查
 

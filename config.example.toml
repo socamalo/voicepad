@@ -12,18 +12,25 @@ api_key  = ""
 model    = "asr-1.0"
 
 # 本机流式识别：把上面改成 backend = "sherpa"，并取消下面几行的注释。
-# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载。
-# 纯中文 + 给输入法做矫正，首选 ctc-multi：首字 20 ms、实时率 0.055，
-# 6 段实测 5 段和大模型结果完全一致（同音错词也不丢）。
-# 三种可选：
-#   ctc        流式 Zipformer2 CTC（纯中文，最快）
-#   zipformer  流式 Zipformer（纯中文）
-#   paraformer 流式 Paraformer（中英双语 / 粤语+英语+方言，会慢一点）
-# 只填 dir 即可，程序自己找模型文件和 tokens.txt。
+# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载，解压到 root 下面。
+#
+# preset 选现成的模型，dir 会被它顶掉：
+#   zh     纯中文，最快。英文按发音猜，OpenAI 会听成「O喷AI」。
+#   zh-en  中英混说，英文认得出原样拼写（OpenAI / API / RTT 都对），
+#          速度与 zh 相当：首字 ~50 ms、实时率 ~0.10。
+# 想自己指定别的模型：不写 preset，直接给 model + dir。
+# [sherpa]
+# preset       = "zh"
+# root         = "C:/models"
+# num_threads  = 2
+
+# 自己指定模型目录时这样写（程序在目录里找模型文件和 tokens.txt）：
 # [sherpa]
 # model       = "ctc"
 # dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13"
 # num_threads = 2
+# 一段说完后补多少毫秒静音，把句尾逼出来；留空按模型给默认值
+# tail_pad_ms = 500
 
 # 大语言模型：把刚说的那段话修订成书面文字（云端）
 [llm]

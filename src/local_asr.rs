@@ -7,10 +7,14 @@ use anyhow::{anyhow, Result};
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 
 use crate::config::SherpaConfig;
+use crate::defaults::SAMPLE_RATE;
 
 pub struct LocalAsr {
     recognizer: OnlineRecognizer,
     stream: OnlineStream,
+    /// 一段说完后补多少毫秒静音。流式模型要凑够一个块才吐出最后几个字，
+    /// 补不够句尾会被吞掉。块越大的模型要补得越多。
+    tail_pad_ms: u32,
 }
 
 impl LocalAsr {
@@ -44,7 +48,11 @@ impl LocalAsr {
         let recognizer = OnlineRecognizer::create(&config)
             .ok_or_else(|| anyhow!("sherpa-onnx 创建识别器失败，检查模型文件路径"))?;
         let stream = recognizer.create_stream();
-        Ok(Self { recognizer, stream })
+        Ok(Self {
+            recognizer,
+            stream,
+            tail_pad_ms: cfg.tail_pad_ms,
+        })
     }
 
     /// 喂一帧 16 kHz 单声道采样。
@@ -87,10 +95,15 @@ impl LocalAsr {
         text
     }
 
-    /// 流式模型最后一块需要右上下文，补 300ms 静音，否则尾部几个字会被吞掉。
+    /// 流式模型最后一块需要右上下文，补一段静音，否则尾部几个字会被吞掉。
+    /// 补多少取决于模型的分块大小：480 ms 分块的模型要补 600 ms 以上才吐得出句尾。
     fn pad_tail(&mut self) {
-        let pad = [0.0f32; 8000];
-        self.stream.accept_waveform(16000, &pad);
+        let n = (self.tail_pad_ms as usize * SAMPLE_RATE as usize) / 1000;
+        if n == 0 {
+            return;
+        }
+        let pad = vec![0.0f32; n];
+        self.stream.accept_waveform(SAMPLE_RATE as i32, &pad);
     }
 
     pub fn reset(&mut self) {
