@@ -17,6 +17,7 @@ pub struct LlmClient {
     model: String,
     system: String,
     reasoning_effort: Option<String>,
+    thinking: Option<String>,
     compact: bool,
 }
 
@@ -35,6 +36,7 @@ impl LlmClient {
         cfg: &ResolvedEndpoint,
         extra: &str,
         reasoning_effort: Option<String>,
+        thinking: Option<String>,
         compact: bool,
     ) -> Self {
         let http = reqwest::Client::builder()
@@ -54,6 +56,7 @@ impl LlmClient {
                 prompt::system_prompt(extra)
             },
             reasoning_effort,
+            thinking,
             compact,
         }
     }
@@ -112,6 +115,9 @@ impl LlmClient {
         // 只有支持 thinking 的模型（MiniMax）才发；本机 Ollama 小模型收到会直接 400。
         if let Some(effort) = &self.reasoning_effort {
             body["reasoning_effort"] = serde_json::Value::String(effort.clone());
+        }
+        if let Some(kind) = &self.thinking {
+            body["thinking"] = serde_json::json!({ "type": kind });
         }
 
         let resp = self

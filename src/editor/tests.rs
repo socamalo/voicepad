@@ -76,6 +76,38 @@ fn replaces_previous_paragraph_before_segment() {
 }
 
 #[test]
+fn replacing_previous_paragraph_keeps_color_marks_aligned() {
+    let mut doc = Document::new();
+    doc.asr_append(1, "旧上一段九字。", 0, true);
+    doc.finish(1, "旧上一段九字。", 0, true);
+    doc.asr_append(2, "八是数字的八", 0, true);
+    assert_eq!(doc.mark_ranges(), vec![(0, 7, MarkKind::Llm)]);
+
+    // 模型把上一段改短了：旧标记必须清掉，新上一段重新标成模型改的，
+    // 不能留一段超长的蓝色盖到下一段开头。
+    assert!(doc.replace_prev_paragraph("旧上一段九字。", "新的上一段。"));
+    let marks = doc.mark_ranges();
+    assert_eq!(marks, vec![(0, 6, MarkKind::Llm)]);
+    assert_eq!(doc.text, "新的上一段。\n八是数字的八");
+}
+
+#[test]
+fn same_length_human_replacement_is_marked() {
+    let mut doc = Document::new();
+    doc.text = "模型修订文本".to_owned();
+    doc.marks.push(Mark {
+        start: 0,
+        end: 6,
+        kind: MarkKind::Llm,
+    });
+    // 把「修订」两个字换成同样长度的「人工」
+    doc.note_human_edit_range(2, 2, 2);
+    let marks = doc.mark_ranges();
+    assert!(marks.contains(&(2, 4, MarkKind::Human)), "{marks:?}");
+    assert!(marks.iter().all(|m| *m != (2, 4, MarkKind::Llm)));
+}
+
+#[test]
 fn streaming_hypothesis_replaces_segment_text() {
     let mut doc = Document::new();
     let (_, cursor) = doc.set_segment_text(1, "中午吃", 0, true);

@@ -37,7 +37,7 @@ system_prompt_extra = ""
 |---|---|---|
 | 识别 | `sherpa` / 预置 `zh`，`C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13` | 全本地，首字 20 ms、实时率 0.055，6 段实测 5 段和大模型结果完全一致 |
 | 识别（中英混说） | `sherpa` / 预置 `zh-en`，`C:/models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05` | 英文认得出原样拼写，首字 44 ms、实时率 0.104 |
-| 修订 | `MiniMax-M3.1-Flash`（`https://api.minimax.cn/v1`） | 云端，一段话 2–3 秒，能把「八合里」这类逐字解释收回来 |
+| 修订 | `MiniMax-M3`（`thinking = "disabled"`，`https://api.minimax.cn/v1`） | 云端，关闭思考后一段话约 1–1.5 秒，能把「八合里」这类逐字解释收回来 |
 
 识别全在本机，只有文字发去修订。本机 Ollama 试过：1.5b / 3b 在纯 CPU 上只能做标点和英文大小写，删语气词、还原术语都做不到（实测见下），所以修订放云端。
 
@@ -48,7 +48,8 @@ system_prompt_extra = ""
 | `base_url` | 填到 `/v1` 这一层，程序自己接 `/chat/completions` |
 | `api_key` | 必填；留空会去读环境变量 `MINIMAX_API_KEY`（Ollama 随便写 `ollama`） |
 | `model` | 供应商给的模型名，照抄，不要自己拼 |
-| `reasoning_effort` | 支持 thinking 的模型（MiniMax）填 `"low"` 最快；本机小模型不认这个参数，填 `""` 即不发送 |
+| `reasoning_effort` | 仅 `MiniMax-M3.1-Flash` 生效（`low` 最快）；本机小模型不认这个参数，填 `""` 即不发送 |
+| `thinking` | 留空不发送；`"disabled"` 关闭思考（`MiniMax-M3` 支持，修订快很多；`MiniMax-M3.1-Flash` 强制思考，传这个会 400） |
 
 ### 本机 Ollama（可选，能力有限）
 
@@ -60,6 +61,7 @@ base_url = "http://127.0.0.1:11434/v1"
 api_key  = "ollama"          # Ollama 不校验，但不能留空
 model    = "qwen2.5:1.5b"
 reasoning_effort = ""        # 小模型不认这个字段，留空就不发，否则 Ollama 直接 400
+thinking = ""                # 留空就不发
 system_prompt_extra = ""
 ```
 
@@ -116,7 +118,7 @@ backend = "sherpa"
 # 其余字段用不到，可以留着
 
 [sherpa]
-preset      = "zh"                # zh / zh-en
+preset      = "zh-en"             # 中英混说用 zh-en；纯中文用 zh
 root        = "C:/models"
 num_threads = 2
 ```
@@ -155,6 +157,21 @@ num_threads = 2
 两个数字是同一台机器、同一批音频、交替跑 5 次取的中位数，可以直接比。
 `zh-en` 慢一倍多，但仍然比实时快近 10 倍。
 
+中英混说（PowerPoint / PPT / HTML）实测各模型识别结果：
+
+| 模型 | 识别结果（节选） | 实时率 |
+|---|---|---|
+| `x-asr-480ms` 非 punct（`zh-en` 预置） | POWERPOINT / PPT / HTML 均完整 | 0.087 |
+| `x-asr-160ms` 非 punct | 同样完整，实时率约 0.20，比 480ms 慢 | 0.201 |
+| `x-asr-*-punct` | PowerPoint 对，但把缩写拆成 P P T / H T M L | 0.056–0.196 |
+| `trilingual-paraformer` | powerpoint / ppt / html 全对且小写 | 0.079 |
+| `bilingual-zh-en-2023` | 英文词对，句尾有重复字 | 0.072 |
+| `small-bilingual-zh-en` | 英文基本丢失 | 0.039 |
+
+结论：中英混说默认用 `zh-en`（x-asr-480ms 非 punct）；它输出大写英文词，缩写是完整拼写，
+大小写由修订提示词统一成 `PowerPoint` / `PPT` / `HTML`。`punct` 版会把缩写拆成单个字母，
+不推荐用于经常说英文缩写的场景。
+
 `zh-en` 的模型从 asr-models 发布页下，解压到 `root` 下面：
 
 ```
@@ -167,7 +184,7 @@ https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x
 
 ```toml
 [sherpa]
-preset = "zh-en"      # 改成 zh-en 就是中英混说，改回 zh 就是纯中文
+preset = "zh-en"      # 中英混说；纯中文可改回 zh
 ```
 
 ### 收尾静音

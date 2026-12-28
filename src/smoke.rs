@@ -21,6 +21,7 @@ pub async fn probe_llm(cfg: Resolved, text: &str) -> Result<()> {
         &cfg.llm,
         &cfg.system_prompt_extra,
         cfg.reasoning_effort.clone(),
+        cfg.thinking.clone(),
         cfg.compact,
     );
     println!("接口 {}  模型 {}", cfg.llm.url, cfg.llm.model);
@@ -75,6 +76,7 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {    let 
         &cfg.llm,
         &cfg.system_prompt_extra,
         cfg.reasoning_effort.clone(),
+        cfg.thinking.clone(),
         cfg.compact,
     );
     let mut texts: std::collections::HashMap<u64, String> = Default::default();
@@ -213,6 +215,7 @@ pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
         &cfg.llm,
         &cfg.system_prompt_extra,
         cfg.reasoning_effort.clone(),
+        cfg.thinking.clone(),
         cfg.compact,
     );
     let out = llm

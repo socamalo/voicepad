@@ -75,25 +75,24 @@ impl Document {
         self.marks.iter().map(|m| (m.start, m.end, m.kind)).collect()
     }
 
-    /// 用户手动改了一段：裁掉被改动范围里的旧标记，后面的标记跟着平移，
-    /// 再把新打的字标成「人改的」。`at` 是改动开始的字符下标，`delta` 是字符数变化（删字为负）。
-    pub fn note_human_edit(&mut self, at: usize, delta: isize) {
-        let removed_end = if delta < 0 { at + (-delta) as usize } else { at };
-        self.clear_marks(at, removed_end);
-
+    /// 精确记录一次人工修改：从 `start` 起的 `removed` 个字被替换成 `inserted` 个字。
+    /// 同长度的替换（删几个又打几个）也能正确清掉旧颜色并标成人工修改色。
+    pub fn note_human_edit_range(&mut self, start: usize, removed: usize, inserted: usize) {
+        let end = start + removed;
+        self.clear_marks(start, end);
+        let delta = inserted as isize - removed as isize;
         if delta != 0 {
             for m in self.marks.iter_mut() {
-                if m.start >= removed_end {
+                if m.start >= end {
                     m.start = (m.start as isize + delta).max(0) as usize;
                     m.end = (m.end as isize + delta).max(0) as usize;
                 }
             }
         }
-
-        if delta > 0 {
+        if inserted > 0 {
             self.marks.push(Mark {
-                start: at,
-                end: at + delta as usize,
+                start,
+                end: start + inserted,
                 kind: MarkKind::Human,
             });
         }
@@ -417,6 +416,11 @@ impl Document {
         }
 
         let keep = head.len() - last.len();
+        let old_start_chars = self.text[..keep].chars().count();
+        let old_chars = last.chars().count();
+        let new_chars = new.chars().count();
+        let delta_chars = new_chars as isize - old_chars as isize;
+
         let mut text = String::with_capacity(self.text.len() + new.len());
         text.push_str(&head[..keep]);
         text.push_str(new);
@@ -428,6 +432,27 @@ impl Document {
         if let Some(seg) = self.seg.as_mut() {
             seg.start = (seg.start as isize + delta).max(0) as usize;
         }
+
+        // 上一段被模型改写后，颜色标记必须跟着正文一起改：
+        // 清掉旧上一段的标记，后面的标记按字符数平移，新上一段整段标成模型改的。
+        let old_end_chars = old_start_chars + old_chars;
+        self.clear_marks(old_start_chars, old_end_chars);
+        if delta_chars != 0 {
+            for m in self.marks.iter_mut() {
+                if m.start >= old_end_chars {
+                    m.start = (m.start as isize + delta_chars).max(0) as usize;
+                    m.end = (m.end as isize + delta_chars).max(0) as usize;
+                }
+            }
+        }
+        if new_chars > 0 {
+            self.marks.push(Mark {
+                start: old_start_chars,
+                end: old_start_chars + new_chars,
+                kind: MarkKind::Llm,
+            });
+        }
+        self.normalize_marks();
         true
     }
 

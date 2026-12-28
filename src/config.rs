@@ -120,6 +120,10 @@ pub struct LlmSection {
     /// 本机 Ollama 的小模型不认这个参数，留空即不发送。
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    /// 思考开关：留空不发送；"disabled" 关闭 thinking（MiniMax-M3 支持，直接跳过思考，
+    /// 比 M3.1-Flash 的强制思考快很多）；"adaptive" 开启。
+    #[serde(default)]
+    pub thinking: String,
     /// 用短提示词、只输出正文：本机小模型专用，提示词越短首字越快。
     #[serde(default)]
     pub compact: bool,
@@ -141,6 +145,8 @@ pub struct Resolved {
     pub system_prompt_extra: String,
     /// None 表示不发这个字段（本机小模型不认）。
     pub reasoning_effort: Option<String>,
+    /// None 表示不发 thinking 字段。
+    pub thinking: Option<String>,
     pub compact: bool,
     /// 用了哪个预置模型；没写 preset 就是 None。
     pub sherpa_preset: Option<String>,
@@ -359,6 +365,18 @@ impl Config {
                 "llm.api_key 为空：请在配置里填写，或设置环境变量 {KEY_ENV}"
             ));
         }
+        let thinking = self.llm.thinking.trim().to_ascii_lowercase();
+        if self.llm.model.to_ascii_lowercase().contains("3.1-flash")
+            && thinking == "disabled"
+        {
+            errs.push(
+                "llm.thinking = \"disabled\" 不被 MiniMax-M3.1-Flash 支持（会返回 400）；\
+                 想关闭思考请把 llm.model 换成 MiniMax-M3，或用 reasoning_effort 调低思考深度"
+                    .to_owned(),
+            );
+        } else if !thinking.is_empty() && !matches!(thinking.as_str(), "disabled" | "adaptive") {
+            errs.push("llm.thinking 只能是 disabled、adaptive 或留空".to_owned());
+        }
         errs
     }
 
@@ -397,6 +415,10 @@ impl Config {
             reasoning_effort: {
                 let e = self.llm.reasoning_effort.trim();
                 if e.is_empty() { None } else { Some(e.to_owned()) }
+            },
+            thinking: {
+                let t = self.llm.thinking.trim();
+                if t.is_empty() { None } else { Some(t.to_owned()) }
             },
             compact: self.llm.compact,
             sherpa_preset,
@@ -545,6 +567,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                thinking: String::new(),
                 compact: false,
             },
         };
@@ -579,6 +602,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                thinking: String::new(),
                 compact: false,
             },
         };
@@ -615,6 +639,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                thinking: String::new(),
                 compact: false,
             },
         };
@@ -653,6 +678,7 @@ mod tests {
                 model: "MiniMax-M3.1-Flash".into(),
                 system_prompt_extra: String::new(),
                 reasoning_effort: String::new(),
+                thinking: String::new(),
                 compact: false,
             },
         }

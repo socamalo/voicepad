@@ -127,6 +127,7 @@ impl VoiceApp {
             cfg.llm.clone(),
             cfg.system_prompt_extra.clone(),
             cfg.reasoning_effort.clone(),
+            cfg.thinking.clone(),
             cfg.compact,
             ui_tx.clone(),
             llm_rx,
@@ -1157,6 +1158,15 @@ impl VoiceApp {
             .as_ref()
             .and_then(|s| self.doc.text.get(..s.start))
             .map(|h| h.chars().count());
+        // 改之前的选区：用来精确算出这次人工编辑替换了哪一段。
+        let old_selection = egui::TextEdit::load_state(ui.ctx(), self.editor_id)
+            .and_then(|state| state.cursor.char_range())
+            .map(|r| {
+                let a = r.primary.index.0;
+                let b = r.secondary.index.0;
+                (a.min(b), a.max(b))
+            })
+            .filter(|(_, hi)| *hi <= chars_before);
 
         let output = egui::TextEdit::multiline(&mut self.doc.text)
             .id(self.editor_id)
@@ -1185,7 +1195,13 @@ impl VoiceApp {
             })
             .unwrap_or(0);
         if edited {
-            self.after_user_edit(idx, text_len_before, chars_before, seg_start_chars);
+            self.after_user_edit(
+                idx,
+                text_len_before,
+                chars_before,
+                seg_start_chars,
+                old_selection,
+            );
         }
         self.cursor = line_col(&self.doc.text, idx);
     }
@@ -1198,16 +1214,22 @@ impl VoiceApp {
         before_len: usize,
         chars_before: usize,
         seg_start_chars: Option<usize>,
+        old_selection: Option<(usize, usize)>,
     ) {
         // 不管有没有正在说的段，都先把这段改动记成「人改的」，界面上带底色。
+        // 用改前选区精确算出替换区间，同长度替换（删几个打几个）也能正确上色。
         let delta_chars = self.doc.char_count() as isize - chars_before as isize;
-        if delta_chars != 0 {
-            let at = if delta_chars > 0 {
-                cursor_chars.saturating_sub(delta_chars as usize)
-            } else {
-                cursor_chars
-            };
-            self.doc.note_human_edit(at, delta_chars);
+        let selected = old_selection.map(|(lo, hi)| hi - lo).unwrap_or(0);
+        let inserted_raw = delta_chars + selected as isize;
+        let inserted = inserted_raw.max(0) as usize;
+        let removed = (inserted as isize - delta_chars).max(0) as usize;
+        let start = if inserted > 0 {
+            cursor_chars.saturating_sub(inserted)
+        } else {
+            cursor_chars
+        };
+        if inserted > 0 || removed > 0 {
+            self.doc.note_human_edit_range(start, removed, inserted);
         }
 
         let Some(start_chars) = seg_start_chars else {

@@ -149,13 +149,14 @@ pub fn spawn_llm(
     cfg: ResolvedEndpoint,
     extra: String,
     reasoning_effort: Option<String>,
+    thinking: Option<String>,
     compact: bool,
     ui_tx: Sender<UiEvent>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LlmJob>,
     ctx: egui::Context,
 ) {
     handle.spawn(async move {
-        let client = LlmClient::new(&cfg, &extra, reasoning_effort, compact);
+        let client = LlmClient::new(&cfg, &extra, reasoning_effort, thinking, compact);
         // 只有本机模型需要预热和保温；云端每次现算，别白发请求。
         let local = cfg.url.contains("127.0.0.1") || cfg.url.contains("localhost");
         if local {

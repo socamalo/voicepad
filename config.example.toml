@@ -20,7 +20,7 @@ model    = "asr-1.0"
 #          速度与 zh 相当：首字 ~50 ms、实时率 ~0.10。
 # 想自己指定别的模型：不写 preset，直接给 model + dir。
 # [sherpa]
-# preset       = "zh"
+# preset       = "zh-en"
 # root         = "C:/models"
 # num_threads  = 2
 
@@ -38,9 +38,13 @@ model    = "asr-1.0"
 base_url = "https://api.minimax.cn/v1"
 # 留空则读环境变量 MINIMAX_API_KEY
 api_key  = ""
-model    = "MiniMax-M3.1-Flash"
-# 支持 thinking 的模型用 "low" 最快
-reasoning_effort = "low"
+# MiniMax-M3 可以关闭 thinking，修订通常 1 秒多完成；
+# MiniMax-M3.1-Flash 强制思考且不能关闭，长提示词下首字可能等 6–20 秒。
+model    = "MiniMax-M3"
+# 关闭思考：只对 MiniMax-M3 有效；MiniMax-M3.1-Flash 传 disabled 会返回 400。
+thinking = "disabled"
+# 思考深度：仅 MiniMax-M3.1-Flash 支持，取 low / medium / high / xhigh / max；留空不发送。
+reasoning_effort = ""
 # 短提示词模式：只输出正文、不要标签，提示词短，首字更快；质量会掉一点，默认关
 compact = false
 # 风格或特殊指示，追加在内置 system prompt 之后。默认留空
@@ -52,4 +56,5 @@ system_prompt_extra = ""
 # api_key  = "ollama"      # 不能留空
 # model    = "qwen2.5:1.5b"
 # reasoning_effort = ""    # 小模型不认这个字段，发了会 400
+# thinking = ""            # 留空不发送
 
