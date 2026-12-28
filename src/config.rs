@@ -374,8 +374,10 @@ impl Config {
                  想关闭思考请把 llm.model 换成 MiniMax-M3，或用 reasoning_effort 调低思考深度"
                     .to_owned(),
             );
-        } else if !thinking.is_empty() && !matches!(thinking.as_str(), "disabled" | "adaptive") {
-            errs.push("llm.thinking 只能是 disabled、adaptive 或留空".to_owned());
+        } else if !thinking.is_empty()
+            && !matches!(thinking.as_str(), "disabled" | "adaptive" | "enabled")
+        {
+            errs.push("llm.thinking 只能是 disabled、adaptive、enabled 或留空".to_owned());
         }
         errs
     }
