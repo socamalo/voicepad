@@ -25,6 +25,7 @@ enum Mode {
     Gui,
     CheckConfig,
     Devices,
+    AudioProbe(u32),
     Bench,
     BenchAsr(PathBuf),
     Transcribe(PathBuf),
@@ -62,6 +63,16 @@ fn run() -> Result<()> {
             }
             "--check-config" => mode = Mode::CheckConfig,
             "--devices" => mode = Mode::Devices,
+            "--audio-probe" => {
+                let secs = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(3);
+                if args.get(i + 1).and_then(|s| s.parse::<u32>().ok()).is_some() {
+                    i += 1;
+                }
+                mode = Mode::AudioProbe(secs);
+            }
             "--bench" => mode = Mode::Bench,
             "--bench-asr" => {
                 i += 1;
@@ -101,6 +112,7 @@ fn run() -> Result<()> {
     match mode {
         Mode::CheckConfig => check_config(&config_path),
         Mode::Devices => list_devices(),
+        Mode::AudioProbe(secs) => audio::capture::probe(secs),
         Mode::Bench => bench::run(),
         Mode::BenchAsr(path) => {
             let cfg = config::load(&config_path)?.resolve()?;
@@ -258,6 +270,7 @@ fn print_help() {
            voicepad                          打开界面\n\
            voicepad --check-config           检查配置文件\n\
            voicepad --devices                列出麦克风并试开一次\n\
+           voicepad --audio-probe [秒数]     打印麦克风格式、电平和底噪\n\
            voicepad --transcribe-file <wav>  无界面跑一遍识别 + 修订\n\
            voicepad --bench                  界面性能基准\n\
            voicepad --bench-asr <wav>        本机识别延迟基准\n\
