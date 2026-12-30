@@ -9,26 +9,39 @@
 
 ## 配置
 
-配置文件和程序放在同一目录，首次运行会自动生成 `config.toml`：
+从零跑起来三步：装 Rust 并编译（见「运行」）、下载 tinyasr 模型到模型目录（见「本机识别（tinyasr）」）、填好 `config.toml` 的 `[llm]` 密钥。
+
+配置文件和程序放在同一目录，首次运行会自动生成 `config.toml`。默认走本机 tinyasr 识别加云端 MiniMax 修订，照下面填就能跑：
 
 ```toml
 [asr]
-base_url = "https://api.minimax.cn"
+backend  = "tinyasr"
+base_url = ""
 api_key  = ""
-model    = "asr-1.0"
+model    = ""
+
+[tinyasr]
+preset      = "zh"                 # zh 中文（含英文术语）；en 纯英文
+root        = "C:/models/tinyasr"  # 模型目录，见「本机识别（tinyasr）」
+num_threads = 4
 
 [llm]
 base_url = "https://api.minimax.cn/v1"
-api_key  = ""
+api_key  = ""                      # 留空读环境变量 MINIMAX_API_KEY
 model    = "DeepSeek-Flash"
 thinking = "disabled"
+reasoning_effort = ""
+compact = false
 system_prompt_extra = ""
 ```
 
-- `api_key` 留空时读环境变量 `MINIMAX_API_KEY`。
+- `[asr] backend` 决定识别走哪家：`tinyasr` 本机识别（需要 `[tinyasr]` 段和模型文件）；`minimax` 云端识别（填 `base_url = "https://api.minimax.cn"`、`api_key`、`model = "asr-1.0"`，不需要 `[tinyasr]` 段）。
+- 代码里 `backend = "local"` 等同于 `"tinyasr"`。
+- `[llm]` 的 `api_key` 留空时读环境变量 `MINIMAX_API_KEY`；`[asr]` 的 `api_key` 只在 `backend = "minimax"` 时用到。
 - `base_url` 只填到域名（ASR）或 `/v1`（LLM），程序自己拼接口路径。
 - 写错时启动会逐条告诉你哪个字段有问题；也可以 `voicepad --check-config` 先检查。
 - 内置的修订提示词在 `src/prompt.rs` 里，只有 `system_prompt_extra` 暴露给用户。
+- 带注释的完整样例见 `config.example.toml`。
 
 ## 修订接口
 
@@ -81,9 +94,25 @@ system_prompt_extra = ""
 
 ## 运行
 
-```
+需要 Rust（edition 2024，rustc 1.85 及以上；本机用 1.99 验证）。从源码编译：
+
+```bash
+git clone https://github.com/socamalo/voicepad.git
+cd voicepad
 cargo build --release
+```
+
+首次运行前把样例配置复制到 exe 旁边，按上面「配置」填好：
+
+```powershell
+copy config.example.toml target\release\config.toml
+```
+
+然后在 `target\release\config.toml` 里填 `[llm]` 的 `api_key`（或设环境变量 `MINIMAX_API_KEY`），确认模型目录已按下一节放好，再运行：
+
+```
 target\release\voicepad.exe
+voicepad.exe --check-config   # 启动前先检查配置与模型路径
 ```
 
 命令行工具：
@@ -100,17 +129,40 @@ target\release\voicepad.exe
 
 ## 本机识别（tinyasr）
 
-默认走本机 tinyasr（Rust 写的轻量识别库加 INT4 量化模型，https://github.com/dkaraush/tinyasr ，源码在 `vendor/tinyasr`）。模型文件放在 `C:/models/tinyasr`：
+默认走本机 tinyasr（Rust 写的轻量识别库加 INT4 量化模型，https://github.com/dkaraush/tinyasr ，源码在 `vendor/tinyasr`）。模型文件放在 `C:/models/tinyasr`（别的路径改 `[tinyasr] root` 即可）。
 
-| 文件 | 大小 | 用途 |
-|---|---|---|
-| `zh.tzf` | 47.5 MB | 中文（含英文术语），语言 `zh-Hans` |
-| `en-es-it-pt.tzf` | 35.2 MB | 纯英文，语言 `en` |
-| `silero_vad.onnx` | 2.1 MB | 语音活动检测 |
-| `tinypar.tpar` | 0.8 MB | 长段落切分（可选） |
-| `tinylid.bin` | 4.2 MB | 语种识别（可选，本程序未用） |
+### 1. 下载模型
 
-配置：
+从 HuggingFace 的 [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) 下载。仓库里是 `.gz` 压缩包，模型加载器读的是解压后的文件，要解压成同名文件（去掉 `.gz` 后缀）。Windows PowerShell 一键下载并解压到默认目录：
+
+```powershell
+$dir = "C:/models/tinyasr"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$base = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+foreach ($f in "zh.tzf.gz", "en-es-it-pt.tzf.gz", "silero_vad.onnx.gz", "tinypar.tpar.gz") {
+    curl.exe -sL -o "$dir/$f" "$base/$f"
+}
+Add-Type -AssemblyName System.IO.Compression
+Get-ChildItem "$dir/*.gz" | ForEach-Object {
+    $outPath = $_.FullName.Substring(0, $_.FullName.Length - 3)
+    $in  = [System.IO.File]::OpenRead($_.FullName)
+    $out = [System.IO.File]::Create($outPath)
+    $gz  = New-Object System.IO.Compression.GzipStream($in, [System.IO.Compression.CompressionMode]::Decompress)
+    $gz.CopyTo($out); $gz.Dispose(); $out.Dispose(); $in.Dispose()
+}
+```
+
+放好后的目录：
+
+| 文件 | 大小 | 用途 | 必须 |
+|---|---|---|---|
+| `zh.tzf` | 47.5 MB | 中文（含英文术语），语言 `zh-Hans` | `preset = "zh"` 必选 |
+| `silero_vad.onnx` | 2.1 MB | 语音活动检测 | 必选 |
+| `en-es-it-pt.tzf` | 35.2 MB | 纯英文，语言 `en` | 用 `preset = "en"` 时必选 |
+| `tinypar.tpar` | 0.8 MB | 长段落切分 | 可选，没有就不做段落重排 |
+| `tinylid.bin` | 4.2 MB | 语种识别 | 可选，本程序未用 |
+
+### 2. 配置
 
 ```toml
 [asr]
