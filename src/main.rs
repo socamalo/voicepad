@@ -116,16 +116,16 @@ fn run() -> Result<()> {
         Mode::Bench => bench::run(),
         Mode::BenchAsr(path) => {
             let cfg = config::load(&config_path)?.resolve()?;
-            let sherpa = cfg
-                .sherpa
+            let tiny = cfg
+                .tinyasr
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("配置里缺少 [sherpa] 段"))?;
-            asr_bench::run(sherpa, &path)
+                .ok_or_else(|| anyhow::anyhow!("配置里缺少 [tinyasr] 段"))?;
+            asr_bench::run(tiny, &path)
         }
         Mode::Transcribe(path) => {
             let cfg = config::load(&config_path)?.resolve()?;
             let rt = tokio::runtime::Runtime::new()?;
-            if cfg.backend == config::Backend::Sherpa {
+            if cfg.backend == config::Backend::TinyAsr {
                 rt.block_on(smoke::transcribe_file_local(cfg, &path))
             } else {
                 rt.block_on(smoke::transcribe_file(cfg, &path))
@@ -185,27 +185,22 @@ fn check_config(path: &Path) -> Result<()> {
                     ep.api_key.chars().count()
                 );
             }
-            config::Backend::Sherpa => {
-                if let Some(s) = &resolved.sherpa {
+            config::Backend::TinyAsr => {
+                if let Some(t) = &resolved.tinyasr {
                     let preset = resolved
-                        .sherpa_preset
+                        .tinyasr_preset
                         .clone()
                         .unwrap_or_else(|| "（未用预置）".to_owned());
                     println!(
-                        "  识别  sherpa / {}（本机，{} 线程，预置 {}）",
-                        s.model, s.num_threads, preset
+                        "  识别  tinyasr / {}（本机，{} 线程，语言 {}，预置 {}）",
+                        t.model_label, t.num_threads, t.lang, preset
                     );
-                    if s.model == "ctc" {
-                        println!("  模型   {}", s.ctc_model);
-                    } else {
-                        println!("  encoder  {}", s.encoder);
-                        println!("  decoder  {}", s.decoder);
-                        if !s.joiner.is_empty() {
-                            println!("  joiner   {}", s.joiner);
-                        }
-                    }
-                    println!("  tokens   {}", s.tokens);
-                    println!("  收尾静音 {} ms", s.tail_pad_ms);
+                    println!("  模型   {}", t.model_path);
+                    println!("  vad    {}", t.vad_path);
+                    println!(
+                        "  段落   {}",
+                        t.para_path.as_deref().unwrap_or("（不用）")
+                    );
                 }
             }
         }

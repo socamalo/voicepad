@@ -398,7 +398,7 @@ pub fn start(
     device_name: Option<&str>,
     silence_ms: Arc<AtomicU32>,
     sink: Sink,
-    local: Option<crate::config::SherpaConfig>,
+    local: Option<crate::config::TinyAsrConfig>,
 ) -> Result<AudioSession> {
     let host = cpal::default_host();
     let device = match device_name {
@@ -524,7 +524,7 @@ fn worker_loop(
     in_rate: u32,
     silence_ms: Arc<AtomicU32>,
     sink: Sink,
-    local_cfg: Option<crate::config::SherpaConfig>,
+    local_cfg: Option<crate::config::TinyAsrConfig>,
     dropped: Arc<AtomicU64>,
 ) {
     let mut resampler = Resampler::new(in_rate, SAMPLE_RATE);

@@ -17,7 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::audio::capture::{self, AudioSession};
 use crate::config;
-use crate::config::{Backend, Resolved, Settings, SherpaConfig};
+use crate::config::{Backend, Resolved, Settings, TinyAsrConfig};
 use crate::defaults::*;
 use crate::editor::{Document, MarkKind};
 use crate::logging;
@@ -56,7 +56,7 @@ pub struct VoiceApp {
     session_path: PathBuf,
     last_autosave: Instant,
     backend: Backend,
-    sherpa: Option<SherpaConfig>,
+    tinyasr: Option<TinyAsrConfig>,
 
     doc: Document,
     file: Option<PathBuf>,
@@ -149,9 +149,9 @@ impl VoiceApp {
         logging::info(format!(
             "配置：识别 {:?}{}，修订 {} {}",
             cfg.backend,
-            cfg.sherpa
+            cfg.tinyasr
                 .as_ref()
-                .map(|s| format!(" / {}（{} 线程）", s.model, s.num_threads))
+                .map(|s| format!(" / {}（{}，{} 线程）", s.model_label, s.lang, s.num_threads))
                 .unwrap_or_default(),
             cfg.llm.url,
             cfg.llm.model
@@ -165,7 +165,7 @@ impl VoiceApp {
             session_path,
             last_autosave: Instant::now(),
             backend: cfg.backend,
-            sherpa: cfg.sherpa.clone(),
+            tinyasr: cfg.tinyasr.clone(),
             doc: Document::new(),
             file: None,
             encoding: Encoding::Utf8,
@@ -400,8 +400,8 @@ impl VoiceApp {
             ui_tx: self.ui_tx.clone(),
             ctx: self.ctx.clone(),
         };
-        let local = if self.backend == Backend::Sherpa {
-            self.sherpa.clone()
+        let local = if self.backend == Backend::TinyAsr {
+            self.tinyasr.clone()
         } else {
             None
         };

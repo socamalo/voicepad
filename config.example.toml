@@ -3,34 +3,28 @@
 
 # 语音识别：把说的话转成文字
 [asr]
-# minimax = 云端接口；sherpa = 本机 sherpa-onnx 模型（需要在下面加 [sherpa] 段）
-backend  = "minimax"
+# minimax = 云端接口；tinyasr = 本机 tinyasr 模型（用下面的 [tinyasr] 段）
+backend  = "tinyasr"
 # 只填到域名，不要带路径。程序自己拼 /v1/speech_to_text
 base_url = "https://api.minimax.cn"
 # MiniMax 控制台 → 账户管理 → 接口密钥。留空则读环境变量 MINIMAX_API_KEY
 api_key  = ""
 model    = "asr-1.0"
 
-# 本机流式识别：把上面改成 backend = "sherpa"，并取消下面几行的注释。
-# 模型从 https://github.com/k2-fsa/sherpa-onnx/releases 下载，解压到 root 下面。
-#
-# preset 选现成的模型，dir 会被它顶掉：
-#   zh     纯中文，最快。英文按发音猜，OpenAI 会听成「O喷AI」。
-#   zh-en  中英混说，英文认得出原样拼写（OpenAI / API / RTT 都对），
-#          速度与 zh 相当：首字 ~50 ms、实时率 ~0.10。
-# 想自己指定别的模型：不写 preset，直接给 model + dir。
-# [sherpa]
-# preset       = "zh-en"
-# root         = "C:/models"
-# num_threads  = 2
-
-# 自己指定模型目录时这样写（程序在目录里找模型文件和 tokens.txt）：
-# [sherpa]
-# model       = "ctc"
-# dir         = "C:/models/sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13"
-# num_threads = 2
-# 一段说完后补多少毫秒静音，把句尾逼出来；留空按模型给默认值
-# tail_pad_ms = 500
+# 本机识别：tinyasr（https://github.com/dkaraush/tinyasr）
+# 模型放到 root 下面：zh.tzf、en-es-it-pt.tzf、silero_vad.onnx、tinypar.tpar。
+# preset 选现成的模型（模型文件与语言代码一起定下来）：
+#   zh  中文（含英文术语），语言 zh-Hans
+#   en  纯英文，语言 en
+# 想自己指定别的模型：不写 preset，直接给 model + lang。
+[tinyasr]
+preset      = "zh"
+root        = "C:/models/tinyasr"
+num_threads = 4
+# Silero VAD 的 onnx；留空用 root/silero_vad.onnx
+# vad = ""
+# 段落模型 .tpar；留空用 root/tinypar.tpar（不存在就不用），填 off 关闭
+# para = ""
 
 # 大语言模型：把刚说的那段话修订成书面文字（云端）
 [llm]

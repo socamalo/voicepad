@@ -12,13 +12,13 @@ const KEY_ENV: &str = "MINIMAX_API_KEY";
 pub struct Config {
     pub asr: AsrSection,
     #[serde(default)]
-    pub sherpa: Option<SherpaSection>,
+    pub tinyasr: Option<TinyAsrSection>,
     pub llm: LlmSection,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AsrSection {
-    /// `minimax` 用云端接口，`sherpa` 用本机 sherpa-onnx 模型。
+    /// `minimax` 用云端接口，`tinyasr` 用本机 tinyasr 模型。
     #[serde(default = "default_backend")]
     pub backend: String,
     pub base_url: String,
@@ -31,32 +31,20 @@ fn default_backend() -> String {
     "minimax".to_owned()
 }
 
-fn default_threads() -> i32 {
-    2
+fn default_threads() -> usize {
+    4
 }
 
-/// 一段说完后补多少毫秒静音。流式模型要凑够一个块才会吐出最后几个字，
-/// 补不够就会把句尾吞掉。
-pub const DEFAULT_TAIL_PAD_MS: u32 = 500;
-
-/// 预置的本机识别模型：`preset` 名 → (模型族, 模型目录名, 收尾静音毫秒)。
-/// 目录名拼在 `root` 下面。
-const PRESETS: &[(&str, &str, &str, u32)] = &[
-    // 纯中文：最快。英文按发音猜，OpenAI 会被听成「O喷AI」。
-    (
-        "zh",
-        "ctc",
-        "sherpa-onnx-streaming-zipformer-ctc-multi-zh-hans-int8-2023-12-13",
-        500,
-    ),
-    // 中英混说：英文认得出原样拼写，速度与纯中文相当。
-    // 分块 480 ms 的模型要补够两个块（1000 ms 以上）才吐得出句尾。
-    (
-        "zh-en",
-        "zipformer",
-        "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05",
-        1200,
-    ),
+/// 预置的本机识别模型：`preset` 名 → (模型文件, 语言代码)。
+/// 模型文件拼在 `root` 下面。
+///
+/// tinyasr 每次识别只接受一种语言；中文模型能处理中文里夹带的英文术语，
+/// 纯英文音频用 `en` 模型。
+const PRESETS: &[(&str, &str, &str)] = &[
+    // 中文（含英文术语）：中文语音里夹 OpenAI / GitHub / FSD 这类词。
+    ("zh", "zh.tzf", "zh-Hans"),
+    // 纯英文：用 en-es-it-pt 多语包里的英文。
+    ("en", "en-es-it-pt.tzf", "en"),
 ];
 
 /// 预置名列表，写错时告诉用户有哪些可选。
@@ -69,45 +57,33 @@ fn preset_names() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct SherpaSection {
-    /// 预置模型名（zh / zh-en）。填了就用预置的模型族、目录与收尾静音，
-    /// 下面的 model / dir 不再作数。
+pub struct TinyAsrSection {
+    /// 预置模型名（zh / en）。填了就用预置的模型文件与语言代码，
+    /// 下面的 model / lang 不再作数。
     #[serde(default)]
     pub preset: String,
-    /// 模型根目录，预置的模型目录拼在它下面。
-    #[serde(default = "default_root")]
+    /// 模型根目录，预置的模型文件与默认的 vad / para 都拼在它下面。
+    #[serde(default = "default_tiny_root")]
     pub root: String,
-    /// `paraformer` 或 `zipformer`。
-    #[serde(default = "default_sherpa_model")]
+    /// 识别模型文件，绝对路径或相对 root 的文件名。
+    #[serde(default)]
     pub model: String,
-    /// 模型目录；填了它就不必逐个写下面几个路径，程序自己找。
+    /// 语言代码，如 `zh-Hans`、`en`；要与模型文件匹配。
     #[serde(default)]
-    pub dir: String,
-    /// CTC 模型只有一个 onnx 文件，路径填这里。
+    pub lang: String,
+    /// Silero VAD 的 onnx 文件；留空用 root 下的 `silero_vad.onnx`。
     #[serde(default)]
-    pub ctc_model: String,
+    pub vad: String,
+    /// 段落模型 `.tpar`；留空用 root 下的 `tinypar.tpar`（不存在就不用），
+    /// 填 `off` 明确关闭。
     #[serde(default)]
-    pub encoder: String,
-    #[serde(default)]
-    pub decoder: String,
-    /// 只有 zipformer 需要 joiner。
-    #[serde(default)]
-    pub joiner: String,
-    #[serde(default)]
-    pub tokens: String,
+    pub para: String,
     #[serde(default = "default_threads")]
-    pub num_threads: i32,
-    /// 一段说完后补多少毫秒静音；留空用预置的值。
-    #[serde(default)]
-    pub tail_pad_ms: Option<u32>,
+    pub num_threads: usize,
 }
 
-fn default_sherpa_model() -> String {
-    "paraformer".to_owned()
-}
-
-fn default_root() -> String {
-    "C:/models".to_owned()
+fn default_tiny_root() -> String {
+    "C:/models/tinyasr".to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +116,7 @@ fn default_reasoning_effort() -> String {
 pub struct Resolved {
     pub asr: ResolvedEndpoint,
     pub backend: Backend,
-    pub sherpa: Option<SherpaConfig>,
+    pub tinyasr: Option<TinyAsrConfig>,
     pub llm: ResolvedEndpoint,
     pub system_prompt_extra: String,
     /// None 表示不发这个字段（本机小模型不认）。
@@ -149,26 +125,28 @@ pub struct Resolved {
     pub thinking: Option<String>,
     pub compact: bool,
     /// 用了哪个预置模型；没写 preset 就是 None。
-    pub sherpa_preset: Option<String>,
+    pub tinyasr_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Backend {
     Minimax,
-    Sherpa,
+    TinyAsr,
 }
 
 #[derive(Debug, Clone)]
-pub struct SherpaConfig {
-    pub model: String,
-    pub ctc_model: String,
-    pub encoder: String,
-    pub decoder: String,
-    pub joiner: String,
-    pub tokens: String,
-    pub num_threads: i32,
-    /// 一段说完后补多少毫秒静音，把句尾逼出来。
-    pub tail_pad_ms: u32,
+pub struct TinyAsrConfig {
+    /// 识别模型文件的完整路径。
+    pub model_path: String,
+    /// 文件名，给日志和界面显示用。
+    pub model_label: String,
+    /// 语言代码（zh-Hans / en / ...）。
+    pub lang: String,
+    /// Silero VAD onnx 路径。
+    pub vad_path: String,
+    /// 段落模型路径；None 表示不用。
+    pub para_path: Option<String>,
+    pub num_threads: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -202,44 +180,52 @@ pub fn load(path: &Path) -> Result<Config> {
 }
 
 impl Config {
-    /// 把 [sherpa] 段整理成最终模型路径：给了 dir 就从目录里找文件；
-    /// 给了 preset 就整套用预置的（模型族、目录、收尾静音）。
-    fn effective_sherpa(&self) -> Option<SherpaConfig> {
-        let s = self.sherpa.as_ref()?;
-        let mut cfg = SherpaConfig {
-            model: s.model.trim().to_ascii_lowercase(),
-            ctc_model: s.ctc_model.trim().to_owned(),
-            encoder: s.encoder.trim().to_owned(),
-            decoder: s.decoder.trim().to_owned(),
-            joiner: s.joiner.trim().to_owned(),
-            tokens: s.tokens.trim().to_owned(),
-            num_threads: s.num_threads,
-            tail_pad_ms: s.tail_pad_ms.unwrap_or(DEFAULT_TAIL_PAD_MS),
-        };
-
+    /// 把 [tinyasr] 段整理成最终模型路径与语言代码：给了 preset 就整套用预置的
+    /// （模型文件、语言代码），否则用手填的 model / lang。
+    fn effective_tinyasr(&self) -> Option<TinyAsrConfig> {
+        let s = self.tinyasr.as_ref()?;
+        let root = s.root.trim().trim_end_matches(['/', '\\']);
         let name = s.preset.trim().to_ascii_lowercase();
-        match PRESETS.iter().find(|(n, ..)| *n == name) {
-            Some((_, model, dir_name, pad)) => {
-                // 预置说了算：模型族、目录、收尾静音都用预置的，
-                // 下面手填的模型路径不参与，免得跟预置串味。
-                cfg.model = (*model).to_owned();
-                cfg.tail_pad_ms = s.tail_pad_ms.unwrap_or(*pad);
-                cfg.ctc_model.clear();
-                cfg.encoder.clear();
-                cfg.decoder.clear();
-                cfg.joiner.clear();
-                cfg.tokens.clear();
-                let root = s.root.trim().trim_end_matches(['/', '\\']);
-                fill_from_dir(&format!("{root}/{dir_name}"), &mut cfg);
+        let (model_file, lang) = match PRESETS.iter().find(|(n, ..)| *n == name) {
+            Some((_, m, l)) => ((*m).to_owned(), (*l).to_owned()),
+            None => (s.model.trim().to_owned(), s.lang.trim().to_owned()),
+        };
+        let resolve_path = |p: &str| -> String {
+            let p = p.trim();
+            if Path::new(p).is_absolute() {
+                p.to_owned()
+            } else {
+                format!("{root}/{p}")
             }
-            None => {
-                let dir = s.dir.trim();
-                if !dir.is_empty() {
-                    fill_from_dir(dir, &mut cfg);
-                }
-            }
-        }
-        Some(cfg)
+        };
+        let model_path = resolve_path(&model_file);
+        let model_label = Path::new(&model_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model_file.clone());
+        let vad = s.vad.trim();
+        let vad_path = if vad.is_empty() {
+            format!("{root}/silero_vad.onnx")
+        } else {
+            resolve_path(vad)
+        };
+        let para = s.para.trim();
+        let para_path = if para.eq_ignore_ascii_case("off") || para.eq_ignore_ascii_case("none") {
+            None
+        } else if para.is_empty() {
+            let p = format!("{root}/tinypar.tpar");
+            Path::new(&p).is_file().then_some(p)
+        } else {
+            Some(resolve_path(para))
+        };
+        Some(TinyAsrConfig {
+            model_path,
+            model_label,
+            lang,
+            vad_path,
+            para_path,
+            num_threads: s.num_threads,
+        })
     }
 
     /// 返回所有问题；空表示通过。
@@ -248,94 +234,56 @@ impl Config {
         let backend = self.asr.backend.trim().to_ascii_lowercase();
 
         match backend.as_str() {
-            "sherpa" | "local" => {
-                // 预置名要认得，模型目录也要在；预置不对就别再报下面的文件缺失了。
-                let mut preset_bad = false;
-                if let Some(s) = self.sherpa.as_ref() {
-                    let name = s.preset.trim().to_ascii_lowercase();
-                    if !name.is_empty() {
-                        match PRESETS.iter().find(|(n, ..)| *n == name) {
-                            Some((_, _, dir_name, _)) => {
-                                let root = s.root.trim().trim_end_matches(['/', '\\']);
-                                let dir = format!("{root}/{dir_name}");
-                                if !Path::new(&dir).is_dir() {
-                                    errs.push(format!(
-                                        "sherpa.preset = \"{name}\" 的模型目录不存在：{dir}"
-                                    ));
-                                    preset_bad = true;
-                                }
-                            }
-                            None => {
-                                errs.push(format!(
-                                    "sherpa.preset 只能是 {}，当前是 {name}",
-                                    preset_names()
-                                ));
-                                preset_bad = true;
-                            }
-                        }
+            "tinyasr" | "local" => {
+                let s = match self.tinyasr.as_ref() {
+                    None => {
+                        errs.push(
+                            "asr.backend = \"tinyasr\" 时需要在配置里加一个 [tinyasr] 段，填 preset 或 model + lang"
+                                .to_owned(),
+                        );
+                        return errs;
                     }
-                }
-                if preset_bad {
-                    // 预置没解析出来，后面的文件检查只会重复报错。
+                    Some(s) => s,
+                };
+                let name = s.preset.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    if !PRESETS.iter().any(|(n, ..)| *n == name) {
+                        errs.push(format!(
+                            "tinyasr.preset 只能是 {}，当前是 {name}",
+                            preset_names()
+                        ));
+                    }
                 } else {
-                match self.effective_sherpa() {
-                    None => errs.push(
-                        "asr.backend = \"sherpa\" 时需要在配置里加一个 [sherpa] 段，填模型路径或目录"
-                            .to_owned(),
-                    ),
-                    Some(s) => {
-                        if !matches!(s.model.as_str(), "ctc" | "paraformer" | "zipformer") {
-                            errs.push("sherpa.model 只能是 ctc、paraformer 或 zipformer".to_owned());
-                        }
-                        if s.model == "ctc" {
-                            // CTC 模型只有一个 onnx 文件，外加词表。
-                            for (name, path) in
-                                [("ctc_model", &s.ctc_model), ("tokens", &s.tokens)]
-                            {
-                                if path.trim().is_empty() {
-                                    errs.push(format!(
-                                        "sherpa.{name} 没有找到（检查 sherpa.dir）"
-                                    ));
-                                } else if !Path::new(path).exists() {
-                                    errs.push(format!(
-                                        "sherpa.{name} 指向的文件不存在：{path}"
-                                    ));
-                                }
-                            }
-                        } else {
-                            for (name, path) in [
-                                ("encoder", &s.encoder),
-                                ("decoder", &s.decoder),
-                                ("tokens", &s.tokens),
-                            ] {
-                                if path.trim().is_empty() {
-                                    errs.push(format!(
-                                        "sherpa.{name} 没有找到（检查 sherpa.dir）"
-                                    ));
-                                } else if !Path::new(path).exists() {
-                                    errs.push(format!(
-                                        "sherpa.{name} 指向的文件不存在：{path}"
-                                    ));
-                                }
-                            }
-                            if s.model == "zipformer" {
-                                if s.joiner.trim().is_empty() {
-                                    errs.push("sherpa.joiner 没有找到（检查 sherpa.dir）".to_owned());
-                                } else if !Path::new(&s.joiner).exists() {
-                                    errs.push(format!(
-                                        "sherpa.joiner 指向的文件不存在：{}",
-                                        s.joiner
-                                    ));
-                                }
-                            }
-                        }
-                        if s.num_threads < 1 || s.num_threads > 8 {
-                            errs.push("sherpa.num_threads 取 1–8".to_owned());
+                    if s.model.trim().is_empty() {
+                        errs.push("tinyasr.model 不能为空（或填 preset）".to_owned());
+                    }
+                    if s.lang.trim().is_empty() {
+                        errs.push("tinyasr.lang 不能为空（或填 preset）".to_owned());
+                    }
+                }
+                if let Some(cfg) = self.effective_tinyasr() {
+                    if !cfg.model_path.trim().is_empty() && !Path::new(&cfg.model_path).is_file() {
+                        errs.push(format!(
+                            "tinyasr 模型文件不存在：{}",
+                            cfg.model_path
+                        ));
+                    }
+                    if !Path::new(&cfg.vad_path).is_file() {
+                        errs.push(format!(
+                            "tinyasr.vad 文件不存在：{}",
+                            cfg.vad_path
+                        ));
+                    }
+                    if let Some(p) = &cfg.para_path {
+                        if !Path::new(p).is_file() {
+                            errs.push(format!("tinyasr.para 文件不存在：{p}"));
                         }
                     }
                 }
+                if s.num_threads < 1 || s.num_threads > 8 {
+                    errs.push("tinyasr.num_threads 取 1–8".to_owned());
                 }
-            },
+            }
             "" | "minimax" => {
                 if !is_http_url(&self.asr.base_url) {
                     errs.push("asr.base_url 必须以 http:// 或 https:// 开头".to_owned());
@@ -350,7 +298,7 @@ impl Config {
                 }
             }
             other => errs.push(format!(
-                "asr.backend 只能是 minimax 或 sherpa，当前是 {other}"
+                "asr.backend 只能是 minimax 或 tinyasr，当前是 {other}"
             )),
         }
 
@@ -389,13 +337,13 @@ impl Config {
         }
 
         let backend = match self.asr.backend.trim().to_ascii_lowercase().as_str() {
-            "sherpa" | "local" => Backend::Sherpa,
+            "tinyasr" | "local" => Backend::TinyAsr,
             _ => Backend::Minimax,
         };
 
-        let sherpa = self.effective_sherpa();
-        let sherpa_preset = self
-            .sherpa
+        let tinyasr = self.effective_tinyasr();
+        let tinyasr_preset = self
+            .tinyasr
             .as_ref()
             .map(|s| s.preset.trim().to_ascii_lowercase())
             .filter(|n| !n.is_empty());
@@ -407,7 +355,7 @@ impl Config {
                 model: self.asr.model.trim().to_owned(),
             },
             backend,
-            sherpa,
+            tinyasr,
             llm: ResolvedEndpoint {
                 url: join_url(&self.llm.base_url, "/chat/completions", &[]),
                 api_key: resolve_key(&self.llm.api_key).unwrap_or_default(),
@@ -423,59 +371,8 @@ impl Config {
                 if t.is_empty() { None } else { Some(t.to_owned()) }
             },
             compact: self.llm.compact,
-            sherpa_preset,
+            tinyasr_preset,
         })
-    }
-}
-
-/// 从模型目录里按文件名找 encoder / decoder / joiner / tokens。
-fn fill_from_dir(dir: &str, cfg: &mut SherpaConfig) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    files.sort();
-
-    let base = dir.trim_end_matches(['/', '\\']);
-    let pick = |prefix: &str| -> Option<String> {
-        let mut candidates: Vec<&String> = files
-            .iter()
-            .filter(|f| {
-                let lower = f.to_lowercase();
-                lower.starts_with(prefix) && lower.ends_with(".onnx")
-            })
-            .collect();
-        candidates.sort_by_key(|f| {
-            let lower = f.to_lowercase();
-            (!lower.contains("int8"), f.len())
-        });
-        candidates.first().map(|f| format!("{base}/{f}"))
-    };
-
-    if cfg.encoder.trim().is_empty() {
-        cfg.encoder = pick("encoder").unwrap_or_default();
-    }
-    if cfg.decoder.trim().is_empty() {
-        cfg.decoder = pick("decoder").unwrap_or_default();
-    }
-    if cfg.joiner.trim().is_empty() {
-        cfg.joiner = pick("joiner").unwrap_or_default();
-    }
-    // CTC 模型就一个文件，名字有两种：
-    //   model.int8.onnx（2025-06-30 那批）
-    //   ctc-epoch-*.int8.onnx（multi-zh-hans / ctc-small 那批）
-    if cfg.ctc_model.trim().is_empty() {
-        cfg.ctc_model = pick("model")
-            .or_else(|| pick("ctc"))
-            .unwrap_or_default();
-    }
-    if cfg.tokens.trim().is_empty() {
-        if let Some(tokens) = files.iter().find(|f| f.eq_ignore_ascii_case("tokens.txt")) {
-            cfg.tokens = format!("{base}/{tokens}");
-        }
     }
 }
 
@@ -537,6 +434,43 @@ pub fn save_settings(path: &Path, s: &Settings) {
 mod tests {
     use super::*;
 
+    fn llm_section() -> LlmSection {
+        LlmSection {
+            base_url: "https://api.minimax.cn/v1".into(),
+            api_key: "x".into(),
+            model: "MiniMax-M3.1-Flash".into(),
+            system_prompt_extra: String::new(),
+            reasoning_effort: String::new(),
+            thinking: String::new(),
+            compact: false,
+        }
+    }
+
+    fn tiny_section() -> TinyAsrSection {
+        TinyAsrSection {
+            preset: String::new(),
+            root: "C:/models/tinyasr".into(),
+            model: String::new(),
+            lang: String::new(),
+            vad: String::new(),
+            para: String::new(),
+            num_threads: 4,
+        }
+    }
+
+    fn tiny_config(section: TinyAsrSection) -> Config {
+        Config {
+            asr: AsrSection {
+                backend: "tinyasr".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+            },
+            tinyasr: Some(section),
+            llm: llm_section(),
+        }
+    }
+
     #[test]
     fn joins_asr_url_without_double_v1() {
         assert_eq!(
@@ -562,153 +496,81 @@ mod tests {
                 api_key: "x".into(),
                 model: "asr-1.0".into(),
             },
-            sherpa: None,
-            llm: LlmSection {
-                base_url: "https://api.minimax.cn/v1".into(),
-                api_key: "x".into(),
-                model: "MiniMax-M3.1-Flash".into(),
-                system_prompt_extra: String::new(),
-                reasoning_effort: String::new(),
-                thinking: String::new(),
-                compact: false,
-            },
+            tinyasr: None,
+            llm: llm_section(),
         };
         assert_eq!(cfg.validate().len(), 1);
     }
 
     #[test]
-    fn sherpa_backend_requires_model_files() {
-        let cfg = Config {
-            asr: AsrSection {
-                backend: "sherpa".into(),
-                base_url: String::new(),
-                api_key: String::new(),
-                model: String::new(),
-            },
-            sherpa: Some(SherpaSection {
-                preset: String::new(),
-                root: "C:/models".into(),
-                model: "paraformer".into(),
-                dir: String::new(),
-                ctc_model: String::new(),
-                encoder: "C:/nope/encoder.onnx".into(),
-                decoder: "C:/nope/decoder.onnx".into(),
-                joiner: String::new(),
-                tokens: "C:/nope/tokens.txt".into(),
-                num_threads: 2,
-                tail_pad_ms: None,
-            }),
-            llm: LlmSection {
-                base_url: "https://api.minimax.cn/v1".into(),
-                api_key: "x".into(),
-                model: "MiniMax-M3.1-Flash".into(),
-                system_prompt_extra: String::new(),
-                reasoning_effort: String::new(),
-                thinking: String::new(),
-                compact: false,
-            },
-        };
-        let errs = cfg.validate();
-        assert!(errs.iter().any(|e| e.contains("encoder")), "{errs:?}");
+    fn tinyasr_backend_requires_model_files() {
+        let mut s = tiny_section();
+        s.model = "C:/nope/zh.tzf".into();
+        s.lang = "zh-Hans".into();
+        s.vad = "C:/nope/vad.onnx".into();
+        let errs = tiny_config(s).validate();
+        assert!(errs.iter().any(|e| e.contains("模型文件不存在")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("vad 文件不存在")), "{errs:?}");
         assert!(!errs.iter().any(|e| e.contains("asr.api_key")), "{errs:?}");
     }
 
     #[test]
-    fn ctc_backend_wants_one_model_file() {
-        let cfg = Config {
-            asr: AsrSection {
-                backend: "sherpa".into(),
-                base_url: String::new(),
-                api_key: String::new(),
-                model: String::new(),
-            },
-            sherpa: Some(SherpaSection {
-                preset: String::new(),
-                root: "C:/models".into(),
-                model: "ctc".into(),
-                dir: String::new(),
-                ctc_model: "C:/nope/model.int8.onnx".into(),
-                encoder: String::new(),
-                decoder: String::new(),
-                joiner: String::new(),
-                tokens: "C:/nope/tokens.txt".into(),
-                num_threads: 2,
-                tail_pad_ms: None,
-            }),
-            llm: LlmSection {
-                base_url: "https://api.minimax.cn/v1".into(),
-                api_key: "x".into(),
-                model: "MiniMax-M3.1-Flash".into(),
-                system_prompt_extra: String::new(),
-                reasoning_effort: String::new(),
-                thinking: String::new(),
-                compact: false,
-            },
-        };
-        let errs = cfg.validate();
-        // CTC 不需要 encoder/decoder/joiner，只报模型文件与词表。
-        assert!(errs.iter().any(|e| e.contains("ctc_model")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("tokens")), "{errs:?}");
-        assert!(!errs.iter().any(|e| e.contains("encoder")), "{errs:?}");
-        assert!(!errs.iter().any(|e| e.contains("joiner")), "{errs:?}");
-    }
-
-    fn preset_config(name: &str) -> Config {
-        Config {
-            asr: AsrSection {
-                backend: "sherpa".into(),
-                base_url: String::new(),
-                api_key: String::new(),
-                model: String::new(),
-            },
-            sherpa: Some(SherpaSection {
-                preset: name.into(),
-                root: "C:/models".into(),
-                model: String::new(),
-                dir: String::new(),
-                ctc_model: String::new(),
-                encoder: String::new(),
-                decoder: String::new(),
-                joiner: String::new(),
-                tokens: String::new(),
-                num_threads: 2,
-                tail_pad_ms: None,
-            }),
-            llm: LlmSection {
-                base_url: "https://api.minimax.cn/v1".into(),
-                api_key: "x".into(),
-                model: "MiniMax-M3.1-Flash".into(),
-                system_prompt_extra: String::new(),
-                reasoning_effort: String::new(),
-                thinking: String::new(),
-                compact: false,
-            },
-        }
-    }
-
-    #[test]
     fn unknown_preset_is_reported() {
-        let errs = preset_config("zh-jp").validate();
+        let mut s = tiny_section();
+        s.preset = "zh-jp".into();
+        let errs = tiny_config(s).validate();
         assert!(errs.iter().any(|e| e.contains("preset")), "{errs:?}");
     }
 
     #[test]
-    fn preset_picks_model_family_and_tail_pad() {
-        let cfg = preset_config("zh-en");
-        let s = cfg.effective_sherpa().expect("有 [sherpa] 段");
-        assert_eq!(s.model, "zipformer");
-        // 分块大的模型要补更多静音才吐得出句尾。
-        assert!(s.tail_pad_ms >= 1000, "{}", s.tail_pad_ms);
+    fn preset_picks_model_and_lang() {
+        let mut s = tiny_section();
+        s.preset = "zh".into();
+        let cfg = tiny_config(s);
+        let t = cfg.effective_tinyasr().expect("有 [tinyasr] 段");
+        assert!(t.model_path.ends_with("zh.tzf"), "{}", t.model_path);
+        assert_eq!(t.lang, "zh-Hans");
+        assert!(t.vad_path.ends_with("silero_vad.onnx"), "{}", t.vad_path);
+        assert!(t.para_path.is_some());
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
     }
 
     #[test]
-    fn preset_overrides_explicit_model_and_dir() {
-        let mut cfg = preset_config("zh");
-        if let Some(s) = cfg.sherpa.as_mut() {
-            s.model = "zipformer".into();
-            s.dir = "C:/somewhere/else".into();
-        }
-        let s = cfg.effective_sherpa().expect("有 [sherpa] 段");
-        assert_eq!(s.model, "ctc");
+    fn preset_overrides_explicit_model_and_lang() {
+        let mut s = tiny_section();
+        s.preset = "en".into();
+        s.model = "C:/somewhere/zh.tzf".into();
+        s.lang = "zh-Hans".into();
+        let t = tiny_config(s).effective_tinyasr().expect("有 [tinyasr] 段");
+        assert_eq!(t.model_label, "en-es-it-pt.tzf");
+        assert_eq!(t.lang, "en");
+    }
+
+    #[test]
+    fn explicit_model_and_lang_used_without_preset() {
+        let mut s = tiny_section();
+        s.model = "C:/models/tinyasr/zh.tzf".into();
+        s.lang = "zh-Hans".into();
+        s.para = "off".into();
+        let t = tiny_config(s).effective_tinyasr().expect("有 [tinyasr] 段");
+        assert_eq!(t.model_path, "C:/models/tinyasr/zh.tzf");
+        assert_eq!(t.lang, "zh-Hans");
+        assert!(t.para_path.is_none());
+    }
+
+    #[test]
+    fn missing_section_is_reported() {
+        let cfg = Config {
+            asr: AsrSection {
+                backend: "tinyasr".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+            },
+            tinyasr: None,
+            llm: llm_section(),
+        };
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("[tinyasr]")), "{errs:?}");
     }
 }

@@ -175,10 +175,10 @@ pub async fn transcribe_file(cfg: Resolved, path: &Path) -> Result<()> {    let 
 }
 
 pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
-    let sherpa = cfg
-        .sherpa
+    let tiny = cfg
+        .tinyasr
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("配置里缺少 [sherpa] 段"))?;
+        .ok_or_else(|| anyhow::anyhow!("配置里缺少 [tinyasr] 段"))?;
     let (samples, rate) = read_wav(path)?;
     let samples = if rate != SAMPLE_RATE {
         Resampler::new(rate, SAMPLE_RATE).process(&samples)
@@ -186,11 +186,12 @@ pub async fn transcribe_file_local(cfg: Resolved, path: &Path) -> Result<()> {
         samples
     };
 
-    let mut asr = LocalAsr::new(sherpa)?;
+    let mut asr = LocalAsr::new(tiny)?;
     println!(
-        "本机识别 {} 秒音频（{}）…",
+        "本机识别 {} 秒音频（{} / {}）…",
         samples.len() as f32 / SAMPLE_RATE as f32,
-        sherpa.model
+        tiny.model_label,
+        tiny.lang
     );
 
     let t0 = std::time::Instant::now();

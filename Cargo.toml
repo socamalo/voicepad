@@ -19,7 +19,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "1.2.3"
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
-sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
+tinyasr = { path = "vendor/tinyasr" }
 dirs = { version = "7.0.0", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 

@@ -11,12 +11,12 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::audio::resample::Resampler;
-use crate::config::SherpaConfig;
+use crate::config::TinyAsrConfig;
 use crate::defaults::{FRAME_LEN, SAMPLE_RATE};
 use crate::local_asr::LocalAsr;
 
 /// 跑一遍，返回 (首字延迟 ms, 总耗时 ms, 每帧耗时, 识别文本)。
-pub fn measure(cfg: &SherpaConfig, samples: &[f32]) -> Result<Measure> {
+pub fn measure(cfg: &TinyAsrConfig, samples: &[f32]) -> Result<Measure> {
     let mut asr = LocalAsr::new(cfg)?;
 
     let total_start = Instant::now();
@@ -79,7 +79,7 @@ impl Measure {
 }
 
 /// 命令行入口：`--bench-asr <wav>`
-pub fn run(cfg: &SherpaConfig, path: &Path) -> Result<()> {
+pub fn run(cfg: &TinyAsrConfig, path: &Path) -> Result<()> {
     let (samples, rate) = read_wav(path)?;
     let samples = if rate != SAMPLE_RATE {
         Resampler::new(rate, SAMPLE_RATE).process(&samples)
@@ -89,8 +89,8 @@ pub fn run(cfg: &SherpaConfig, path: &Path) -> Result<()> {
     let audio_s = samples.len() as f32 / SAMPLE_RATE as f32;
 
     println!(
-        "模型 {}，音频 {:.2} 秒（{} 线程）",
-        cfg.model, audio_s, cfg.num_threads
+        "模型 {}（{}），音频 {:.2} 秒（{} 线程）",
+        cfg.model_label, cfg.lang, audio_s, cfg.num_threads
     );
 
     // 跑两遍：第一遍含模型加载与预热，第二遍才是稳态速度。

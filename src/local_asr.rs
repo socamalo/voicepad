@@ -1,112 +1,134 @@
-//! 本机流式识别：sherpa-onnx 的 OnlineRecognizer（流式 Paraformer / Zipformer）。
+//! 本机识别：tinyasr 的流式 Session。
 //!
-//! 音频按 10ms 帧喂进来，每喂一帧就能拿到最新的整段假设，
-//! 界面那边直接用它替换这一段的文字，做到「边说边出字」。
+//! 音频按 10ms 帧喂进来（tinyasr 内部按 40ms 帧处理并在每次变化时给出事件），
+//! `partial()` 返回这一段的实时全文，`finish()` 在段尾定稿并清空准备下一段。
+//!
+//! tinyasr 的 Session 借用了 [`tinyasr::Models`]，这里把模型加载一次后放进全局
+//! 静态变量，整个进程只加载一份权重。
 
-use anyhow::{anyhow, Result};
-use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
+use std::sync::OnceLock;
 
-use crate::config::SherpaConfig;
-use crate::defaults::SAMPLE_RATE;
+use anyhow::{Result, anyhow};
+use tinyasr::{Event, Models, Options, Session, Word};
+
+use crate::config::TinyAsrConfig;
+
+/// 权重加载一次后常驻；`None` 表示上次加载失败（下次调用会重试）。
+static MODELS: OnceLock<&'static Models> = OnceLock::new();
+
+fn load_models(cfg: &TinyAsrConfig) -> Result<&'static Models> {
+    if let Some(m) = MODELS.get() {
+        return Ok(m);
+    }
+    let mut models = Models::load_file(&cfg.model_path, &cfg.vad_path)
+        .map_err(|e| anyhow!("tinyasr 加载模型失败（{}）：{e}", cfg.model_path))?;
+    models.set_threads(cfg.num_threads.max(1));
+    if let Some(para) = &cfg.para_path {
+        models
+            .set_para_file(Some(std::path::Path::new(para)))
+            .map_err(|e| anyhow!("tinyasr 加载段落模型失败（{para}）：{e}"))?;
+    }
+    let leaked: &'static Models = Box::leak(Box::new(models));
+    let _ = MODELS.set(leaked);
+    Ok(*MODELS.get().unwrap_or(&leaked))
+}
+
+/// 往已有文本后面追加一串词：`join = true` 的词直接贴在前一个词后面（中文按字、标点），
+/// 其余词之间留一个空格（英文）。
+fn append_words(mut base: String, words: &[Word]) -> String {
+    for w in words {
+        if w.join || base.is_empty() {
+            base.push_str(&w.text);
+        } else {
+            base.push(' ');
+            base.push_str(&w.text);
+        }
+    }
+    base
+}
+
+/// 实时听写用低 CPU 档：句中刷新走贪心解码、频率减半，句尾与 finish 仍用 beam 4。
+/// 实测 i7-1165G7（4 线程）18.8 秒音频实时率约 0.33，默认档是 0.61。
+fn live_options() -> Options {
+    Options {
+        low_cpu: true,
+        ..Options::default()
+    }
+}
 
 pub struct LocalAsr {
-    recognizer: OnlineRecognizer,
-    stream: OnlineStream,
-    /// 一段说完后补多少毫秒静音。流式模型要凑够一个块才吐出最后几个字，
-    /// 补不够句尾会被吞掉。块越大的模型要补得越多。
-    tail_pad_ms: u32,
+    session: Session<'static>,
+    /// 当前这一段定稿（已 commit）的文本。
+    committed: String,
+    /// 当前这一段的整段实时文本（定稿 + 未定稿）。
+    current: String,
 }
 
 impl LocalAsr {
-    pub fn new(cfg: &SherpaConfig) -> Result<Self> {
-        let mut config = OnlineRecognizerConfig::default();
-
-        match cfg.model.as_str() {
-            "zipformer" => {
-                config.model_config.transducer.encoder = Some(cfg.encoder.clone());
-                config.model_config.transducer.decoder = Some(cfg.decoder.clone());
-                config.model_config.transducer.joiner = Some(cfg.joiner.clone());
-            }
-            "ctc" => {
-                // CTC 模型把 encoder/decoder 打包在一个 onnx 里，
-                // 走 zipformer2_ctc 这条路；它不需要 encoder/decoder/joiner。
-                config.model_config.zipformer2_ctc.model = Some(cfg.ctc_model.clone());
-            }
-            _ => {
-                config.model_config.paraformer.encoder = Some(cfg.encoder.clone());
-                config.model_config.paraformer.decoder = Some(cfg.decoder.clone());
-            }
-        }
-
-        config.model_config.tokens = Some(cfg.tokens.clone());
-        config.model_config.num_threads = cfg.num_threads.max(1);
-        config.model_config.provider = Some("cpu".to_owned());
-        config.decoding_method = Some("greedy_search".to_owned());
-        // 分句由外面的 VAD 按滑块时长决定，这里不开端点检测。
-        config.enable_endpoint = false;
-
-        let recognizer = OnlineRecognizer::create(&config)
-            .ok_or_else(|| anyhow!("sherpa-onnx 创建识别器失败，检查模型文件路径"))?;
-        let stream = recognizer.create_stream();
+    pub fn new(cfg: &TinyAsrConfig) -> Result<Self> {
+        let models = load_models(cfg)?;
+        let session = Session::new(models, &cfg.lang, live_options())
+            .map_err(|e| anyhow!("tinyasr 创建识别会话失败：{e}"))?;
         Ok(Self {
-            recognizer,
-            stream,
-            tail_pad_ms: cfg.tail_pad_ms,
+            session,
+            committed: String::new(),
+            current: String::new(),
         })
     }
 
     /// 喂一帧 16 kHz 单声道采样。
     pub fn accept(&mut self, samples: &[f32]) {
-        self.stream.accept_waveform(16000, samples);
-        while self.recognizer.is_ready(&self.stream) {
-            self.recognizer.decode(&self.stream);
-        }
+        let events = self.session.push(samples);
+        self.apply(events);
     }
 
     /// 当前这一段的整段假设。
     pub fn partial(&self) -> String {
-        self.recognizer
-            .get_result(&self.stream)
-            .map(|r| r.text.trim().to_owned())
-            .unwrap_or_default()
+        self.current.clone()
     }
 
-    /// 这一段说完了：把尾部解码完，取最终文本，然后清空准备下一段。
-    /// 注意不要调用 `input_finished`——流还要继续用。
+    /// 这一段说完了：取最终文本，然后清空准备下一段。
     pub fn finish(&mut self) -> String {
-        self.pad_tail();
-        while self.recognizer.is_ready(&self.stream) {
-            self.recognizer.decode(&self.stream);
-        }
-        let text = self.partial();
+        let events = self.session.finish();
+        self.apply(events);
+        let text = self.current.trim().to_owned();
         self.reset();
         text
     }
 
-    /// 整段音频喂完（文件转写）：补完尾部上下文再取文本。
+    /// 整段音频喂完（文件转写）：取最终文本并清空。
     pub fn finish_audio(&mut self) -> String {
-        self.pad_tail();
-        self.stream.input_finished();
-        while self.recognizer.is_ready(&self.stream) {
-            self.recognizer.decode(&self.stream);
-        }
-        let text = self.partial();
-        self.reset();
-        text
-    }
-
-    /// 流式模型最后一块需要右上下文，补一段静音，否则尾部几个字会被吞掉。
-    /// 补多少取决于模型的分块大小：480 ms 分块的模型要补 600 ms 以上才吐得出句尾。
-    fn pad_tail(&mut self) {
-        let n = (self.tail_pad_ms as usize * SAMPLE_RATE as usize) / 1000;
-        if n == 0 {
-            return;
-        }
-        let pad = vec![0.0f32; n];
-        self.stream.accept_waveform(SAMPLE_RATE as i32, &pad);
+        self.finish()
     }
 
     pub fn reset(&mut self) {
-        self.recognizer.reset(&self.stream);
+        // Session 不可清空复用，直接新建一个。
+        let models = *MODELS.get().expect("LocalAsr 构造时已加载模型");
+        let lang = self.session.lang().to_owned();
+        if let Ok(session) = Session::new(models, &lang, live_options()) {
+            self.session = session;
+        }
+        self.committed.clear();
+        self.current.clear();
+    }
+
+    fn apply(&mut self, events: Vec<Event>) {
+        for ev in events {
+            match ev {
+                Event::Commit(words) => {
+                    self.committed = append_words(std::mem::take(&mut self.committed), &words);
+                    self.current = self.committed.clone();
+                }
+                Event::Replace(words) => {
+                    self.committed = append_words(String::new(), &words);
+                    self.current = self.committed.clone();
+                }
+                Event::Partial { open, tail } => {
+                    let s = append_words(self.committed.clone(), &open);
+                    self.current = append_words(s, &tail);
+                }
+                Event::Eou { .. } => {}
+            }
+        }
     }
 }
